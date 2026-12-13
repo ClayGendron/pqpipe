@@ -1,10 +1,12 @@
 # Keep CI and fuzzing working
 
-*For maintainers.* CI is one GitHub Actions job,
-`.github/workflows/ci.yml`, on `macos-latest`. It runs: build, `make
-warn`, `make test REQUIRE_ALL=1`, `make size`, install and uninstall into
-a staging directory, then a fuzz run (1-second smoke run, then 20
-seconds per target).
+*For maintainers.* CI runs two GitHub Actions jobs in
+`.github/workflows/ci.yml`: `macos-latest` (default build, `make warn`
+with and without `IPV6=1`, `make test REQUIRE_ALL=1`, `make size`,
+install/uninstall into a staging directory, and a 20 s/target fuzz run)
+and `ubuntu-latest` (Linux ELF build, `make warn` with and without
+`IPV6=1`, `make test`, `make size` default and `TINY=1`, `IPV6=1` build,
+and a 20 s/target fuzz run).
 
 ## Run the fuzzers locally
 

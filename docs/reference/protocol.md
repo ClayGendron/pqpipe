@@ -50,20 +50,20 @@ the secp384r1 key share instead of the hybrid one, and the cookie added.
 
 pqpipe requires:
 
+- legacy_version equal to 0x0303;
 - legacy_session_id_echo equal to the 32 bytes it sent;
 - cipher_suite 0x1303 and null compression;
 - supported_versions with 0x0304;
 - key_share with the offered group and a share of exactly the right
   size: 1120 bytes for X25519MLKEM768 (ML-KEM ciphertext, 1088 bytes,
   then X25519 public key, 32 bytes), 97 bytes for secp384r1;
-- no other extension;
+- no unknown or duplicate extensions;
 - the ServerHello to end with its record (no further handshake bytes in
   the same record).
 
-A failure of the first three checks, or a missing supported_versions,
+A failure of the first four checks, or a missing supported_versions,
 gives `PQPIPE_E_ALGO` (this is how a TLS 1.2 server shows up). Unknown
-extensions give `PQPIPE_E_PROTO`. Duplicate extensions are not detected
-separately; the later one wins and the transcript covers both.
+or duplicate extensions give `PQPIPE_E_PROTO`.
 
 ## HelloRetryRequest
 
@@ -73,12 +73,14 @@ HelloRetryRequest. pqpipe accepts at most one, and only if:
 - its key_share selects secp384r1 (2-byte body 0x0018); anything else,
   including a HelloRetryRequest with no key_share (cookie only), gives
   `PQPIPE_E_ALGO`;
-- a cookie, if present, is 3 to 4096 bytes;
-- supported_versions is 0x0304; no other extension.
+- a cookie, if present, is 3 to 4096 bytes with valid internal 2-byte
+  length framing (`length == ext_len - 2`);
+- supported_versions is 0x0304; no unknown or duplicate extensions.
 
 A second HelloRetryRequest gives `PQPIPE_E_PROTO`. The transcript starts
-again with message_hash(ClientHello1) as in section 4.4.1. A dummy
-ChangeCipherSpec is accepted after the HelloRetryRequest.
+again with message_hash(ClientHello1) as in section 4.4.1. At most two
+unencrypted dummy ChangeCipherSpec records are accepted across the
+handshake.
 
 ## Key exchange
 
@@ -89,12 +91,14 @@ ChangeCipherSpec is accepted after the HelloRetryRequest.
 - secp384r1: the X coordinate of the shared point, 48 bytes. The peer
   point is validated by BearSSL's `mul`. The private scalar is below the
   group order (top bit cleared, low bit set, as BearSSL does).
-- Randomness: 208 bytes from `/dev/urandom` per handshake (client random,
-  session id, ML-KEM coins d and z, X25519 key, P-384 key). If it cannot
-  be read the handshake fails with `PQPIPE_E_RANDOM`.
-- Secrets wiped after use: ML-KEM decapsulation key, key shares, random
-  coins, shared secret, handshake and master secrets, handshake traffic
-  secrets. Not wiped: BearSSL hash and HMAC contexts on the stack.
+- Randomness: 208 bytes per handshake from Linux `getrandom(2)` (where
+  available) or `/dev/urandom` (`O_CLOEXEC`, `EINTR`-retried). If it
+  cannot be read the handshake fails with `PQPIPE_E_RANDOM`.
+- Secrets wiped after use (via a non-elidable volatile wipe on every
+  exit path, including errors): ML-KEM decapsulation key, key shares,
+  random coins, shared secret, handshake and master secrets, traffic
+  secrets, nonces, and BearSSL SHA-256/HMAC contexts. `pqpipe_zero()`
+  wipes a finished `pqpipe_conn`.
 
 ## Key schedule
 
@@ -108,8 +112,8 @@ After the ServerHello, pqpipe expects in order:
 
 | Message | Rules |
 |---|---|
-| EncryptedExtensions | only server_name (0) and supported_groups (10) allowed; anything else is `PQPIPE_E_PROTO` |
-| Certificate | empty certificate_request_context; up to 8 certificates passed to the verifier, the rest ignored (but counted); per-certificate extensions skipped; at least one certificate |
+| EncryptedExtensions | only empty server_name (0) and well-formed supported_groups (10), without duplicates; anything else is `PQPIPE_E_PROTO` |
+| Certificate | empty certificate_request_context; up to 8 certificates passed to the verifier, the rest ignored (but counted); per-certificate extensions must be empty; at least one certificate |
 | CertificateVerify | scheme must match the leaf curve; signature over 64 spaces, "TLS 1.3, server CertificateVerify", 0x00, transcript hash |
 | Finished | 32-byte HMAC compared in constant time |
 
@@ -130,19 +134,20 @@ boundaries: handshake data left in the buffer when a key changes is
 | Ciphertext length | at most 16,640 bytes (2^14 + 256), at least 17 when encrypted |
 | Plaintext length | at most 16,384 bytes |
 | Records sent | at most 16,384 bytes of plaintext; no padding |
-| Nonce | IV XOR 64-bit sequence number; separate read and write sequence numbers, reset at every key change |
-| Inner content type | last non-zero byte of the plaintext; all-zero plaintext refused |
+| Nonce | IV XOR 64-bit sequence number; separate read and write sequence numbers, reset at every key change; saturation at 2^64 - 1 fails with `PQPIPE_E_PROTO` (no wrap) |
+| Inner content type | last non-zero byte of the plaintext; all-zero plaintext and protected ChangeCipherSpec refused |
 | Plaintext records | only before the server's keys are in use, and ChangeCipherSpec |
-| ChangeCipherSpec | only the single byte 0x01, only during the handshake |
-| Handshake messages | up to 16,384 bytes each, may span records |
-| Empty application data records | accepted and skipped |
+| ChangeCipherSpec | only the single byte 0x01, unencrypted, at most 2 during the handshake |
+| Handshake messages | up to 16,384 bytes each, may span records; must not interleave with application data |
+| Empty application data records | accepted up to 32 consecutive non-data records |
 
 ## Alerts
 
-- Received: close_notify ends the read side (`pqpipe_read` returns 0).
-  Every other alert, whatever its level, ends the connection with
-  `PQPIPE_E_ALERT - description`. An alert record that is not exactly
-  2 bytes is `PQPIPE_E_PROTO`.
+- Received: warning-level `close_notify` (level 1, description 0) ends
+  the read side (`pqpipe_read` returns 0) and wipes read keys. Invalid
+  alert levels (neither 1 nor 2) or lengths other than 2 bytes give
+  `PQPIPE_E_PROTO`. Every other alert ends the connection with
+  `PQPIPE_E_ALERT - description`.
 - Sent on failure (best effort, never after pqpipe's close_notify, never
   for I/O errors or received alerts):
 
@@ -162,8 +167,8 @@ boundaries: handshake data left in the buffer when a key changes is
 
 | Message | Handling |
 |---|---|
-| NewSessionTicket (4) | parsed for length, ignored |
-| KeyUpdate (24) | body must be one byte, 0 or 1, and end its record. The read key is updated. If 1 (update_requested) and pqpipe has not sent close_notify: buffered data is flushed, a KeyUpdate(0) is sent under the old key, then the write key is updated. |
+| NewSessionTicket (4) | parsed for length, ignored (counts toward 32 consecutive non-data limit) |
+| KeyUpdate (24) | body must be one byte, 0 or 1, and end its record (counts toward 32 consecutive non-data limit). The read key is updated. If 1 (update_requested) and pqpipe has not sent close_notify: buffered data is flushed, a KeyUpdate(0) is sent under the old key, then the write key is updated. |
 | anything else | `PQPIPE_E_PROTO` |
 | ChangeCipherSpec | `PQPIPE_E_PROTO` |
 

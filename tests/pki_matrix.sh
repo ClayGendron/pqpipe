@@ -36,13 +36,19 @@ t rsa384.test "" OK
 t rsachain.test "" OK
 t v1.test "" -17
 t namecleaf.test "" -17
+t namecncleaf.test "" -17
+t inteku.test "" -17
+t intekucrit.test "" -17
+t intekus.test "" OK
+t rsa1024.test "" -17
 t badsig.test "" -19 good.test
 t order.test "" -19 good.test
 t noint.test "" -19 good.test
 t good.test $K/rroot.pem -19
 t direct.test $K/cafile_direct.pem OK
 t good.test $K/cafile_leafonly.pem OK
-t badsig.test $K/cafile_leafonly.pem OK good.test   # direct trust: DN+key only, like BearSSL
+t badsig.test $K/cafile_leafonly.pem -19 good.test  # direct trust: exact DER SHA-256
+t pinforge.test $K/cafile_leafonly.pem -19          # same subject+key, different SAN
 t direct.test "" -19
 echo "  PKI matrix: $pass passed, $fail mismatched (of $((pass + fail)))"
 [ $fail -eq 0 ]

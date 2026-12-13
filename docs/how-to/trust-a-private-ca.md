@@ -44,10 +44,13 @@ format "Privacy Enhanced Mail (.pem)").
 
 ## Pin one server's certificate instead of a CA
 
-If the file holds a certificate that is not a CA (a server's own
-certificate), pqpipe trusts exactly that certificate: the server's
-subject and public key must match it. Its dates and name are still
-checked.
+If the file holds a certificate that is not a CA (`basicConstraints`
+absent or `CA:FALSE`), pqpipe pins **exactly that certificate** by its
+DER SHA-256 digest. Its dates and name are still checked, and it cannot
+vouch for any other certificate or server name. Note that OpenSSL 3's
+`openssl req -x509` defaults to `CA:TRUE`; pass
+`-addext basicConstraints=critical,CA:FALSE` when making a self-signed
+leaf you intend to pin.
 
 ```
 $ echo hello | pqpipe -v -c server.pem -n test.internal 127.0.0.1:8443

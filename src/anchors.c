@@ -31,21 +31,40 @@ typedef struct {
 
 #include "anchors_data.h"
 
-static int push_anchor(pqpipe_trust *tr, const br_x509_trust_anchor *ta)
+#define PEM_DER_MAX (1024UL * 1024UL)   /* max DER bytes per PEM certificate */
+
+static int push_anchor(pqpipe_trust *tr, const br_x509_trust_anchor *ta,
+                       const unsigned char *pin_hash)
 {
     br_x509_trust_anchor *p;
+    pqp_sha256 *h;
     size_t cap;
 
     if (tr->count == tr->cap) {
+        if (tr->cap > ((size_t)-1) / 2 / sizeof(*p)
+            || tr->cap > ((size_t)-1) / 2 / sizeof(*h)) {
+            return -1;
+        }
         cap = tr->cap ? tr->cap * 2 : 16;
         p = (br_x509_trust_anchor *)realloc(tr->ta, cap * sizeof(*p));
         if (p == NULL) {
             return -1;
         }
         tr->ta = p;
+        h = (pqp_sha256 *)realloc(tr->pin_sha256, cap * sizeof(*h));
+        if (h == NULL) {
+            return -1;
+        }
+        tr->pin_sha256 = h;
         tr->cap = cap;
     }
-    tr->ta[tr->count++] = *ta;
+    tr->ta[tr->count] = *ta;
+    if (pin_hash != NULL) {
+        memcpy(tr->pin_sha256[tr->count].b, pin_hash, 32);
+    } else {
+        memset(tr->pin_sha256[tr->count].b, 0, 32);
+    }
+    tr->count++;
     return 0;
 }
 
@@ -90,7 +109,7 @@ pqpipe_trust *pqpipe_trust_new(int with_embedded)
             ta.pkey.key.rsa.e = (unsigned char *)e->e;
             ta.pkey.key.rsa.elen = e->e_len;
         }
-        if (push_anchor(tr, &ta) != 0) {
+        if (push_anchor(tr, &ta, NULL) != 0) {
             pqpipe_trust_free(tr);
             return NULL;
         }
@@ -123,6 +142,7 @@ void pqpipe_trust_free(pqpipe_trust *tr)
         }
     }
     free(tr->ta);
+    free(tr->pin_sha256);
     free(tr);
 }
 
@@ -131,15 +151,22 @@ int pqpipe_trust_add_der(pqpipe_trust *tr, const unsigned char *der,
                          size_t len)
 {
     const unsigned char *dn, *k1, *k2;
+    unsigned char pin_hash[32];
     size_t dnlen, n1, n2;
     int is_ca;
     br_x509_trust_anchor ta;
 
+    if (tr == NULL || der == NULL || len == 0) {
+        return -1;
+    }
     memset(&ta, 0, sizeof(ta));
     if (pqp_x509_anchor_info(der, len, &dn, &dnlen, &ta.pkey, &is_ca) != 0) {
         return -1;
     }
     ta.flags = is_ca ? BR_X509_TA_CA : 0;
+    if (!is_ca) {
+        pqp_x509_hash(0, der, len, pin_hash);
+    }
     ta.dn.data = dup_bytes(dn, dnlen);
     ta.dn.len = dnlen;
     if (ta.pkey.key_type == BR_KEYTYPE_RSA) {
@@ -157,7 +184,7 @@ int pqpipe_trust_add_der(pqpipe_trust *tr, const unsigned char *der,
         k2 = k1;
     }
     if (ta.dn.data == NULL || k1 == NULL || k2 == NULL
-        || push_anchor(tr, &ta) != 0) {
+        || push_anchor(tr, &ta, is_ca ? NULL : pin_hash) != 0) {
         free(ta.dn.data);
         free((void *)k1);
         if (k2 != k1) {
@@ -188,6 +215,10 @@ static void der_append(derbuf_t *b, const unsigned char *p, size_t n)
     if (b->oom || n == 0) {
         return;
     }
+    if (n > PEM_DER_MAX || b->len > PEM_DER_MAX - n) {
+        b->oom = 1;
+        return;
+    }
     if (n > b->cap - b->len) {
         cap = b->cap ? b->cap : 2048;
         while (n > cap - b->len) {
@@ -211,7 +242,8 @@ static void der_append(derbuf_t *b, const unsigned char *p, size_t n)
  * byte-at-a-time interpreter and is several times slower). Memory: one
  * certificate at a time.
  */
-static int b64_line(const char *s, unsigned long *acc, int *bits, derbuf_t *out)
+static int b64_line(const char *s, unsigned long *acc, int *bits, int *pad,
+                    derbuf_t *out)
 {
     unsigned char tmp[192];
     size_t n;
@@ -220,6 +252,16 @@ static int b64_line(const char *s, unsigned long *acc, int *bits, derbuf_t *out)
 
     n = 0;
     for (; (c = (unsigned char)*s) != '\0'; s++) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        if (c == '=') {
+            *pad = 1;
+            continue;
+        }
+        if (*pad) {
+            return -1;                      /* data after padding */
+        }
         if (c >= 'A' && c <= 'Z') {
             v = c - 'A';
         } else if (c >= 'a' && c <= 'z') {
@@ -230,8 +272,6 @@ static int b64_line(const char *s, unsigned long *acc, int *bits, derbuf_t *out)
             v = 62;
         } else if (c == '/') {
             v = 63;
-        } else if (c == '=' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            continue;
         } else {
             return -1;
         }
@@ -250,51 +290,100 @@ static int b64_line(const char *s, unsigned long *acc, int *bits, derbuf_t *out)
     return 0;
 }
 
+typedef struct {
+    derbuf_t der;
+    unsigned long acc;
+    int bits;
+    int pad;
+    int state;          /* 0 outside, 1 inside a certificate, 2 inside other */
+    int added;
+} pem_state_t;
+
+static void pem_feed_line(pqpipe_trust *tr, pem_state_t *st, const char *line)
+{
+    if (strncmp(line, "-----BEGIN ", 11) == 0) {
+        st->state = (strncmp(line + 11, "CERTIFICATE-----", 16) == 0
+                     || strncmp(line + 11, "X509 CERTIFICATE-----", 21) == 0) ? 1 : 2;
+        st->der.len = 0;
+        st->der.oom = 0;
+        st->acc = 0;
+        st->bits = 0;
+        st->pad = 0;
+    } else if (strncmp(line, "-----END ", 9) == 0) {
+        if (st->state == 1 && !st->der.oom && st->der.len > 0
+            && st->bits < 6
+            && (st->bits == 0 || (st->acc & ((1UL << st->bits) - 1UL)) == 0)
+            && pqpipe_trust_add_der(tr, st->der.data, st->der.len) == 0) {
+            st->added++;
+        }
+        st->state = 0;
+    } else if (st->state == 1
+               && b64_line(line, &st->acc, &st->bits, &st->pad, &st->der) != 0) {
+        st->state = 2;                      /* bad base64: skip this object */
+    }
+}
+
+int pqp_trust_add_pem_buf(pqpipe_trust *tr, const unsigned char *data,
+                          size_t len)
+{
+    pem_state_t st;
+    char line[256];
+    size_t i, k;
+
+    if (tr == NULL || (len > 0 && data == NULL)) {
+        return 0;
+    }
+    memset(&st, 0, sizeof(st));
+    i = 0;
+    while (i < len) {
+        k = 0;
+        while (i < len && k + 1 < sizeof(line)) {
+            unsigned char ch = data[i++];
+            line[k++] = ch != '\0' ? (char)ch : '\x7f';
+            if (ch == '\n') {
+                break;
+            }
+        }
+        line[k] = '\0';
+        pem_feed_line(tr, &st, line);
+    }
+    free(st.der.data);
+    return st.added;
+}
+
 int pqpipe_trust_add_pem_file(pqpipe_trust *tr, const char *path,
                               char *err, size_t err_size)
 {
     FILE *fp;
-    derbuf_t der;
+    pem_state_t st;
     char line[256];
-    unsigned long acc;
-    int bits;
-    int state;          /* 0 outside, 1 inside a certificate, 2 inside other */
-    int added;
 
+    if (tr == NULL || path == NULL) {
+        if (err != NULL && err_size > 0) {
+            snprintf(err, err_size, "cannot open CA file %s",
+                     path != NULL ? path : "(null)");
+        }
+        return -1;
+    }
     fp = fopen(path, "rb");
     if (fp == NULL) {
-        snprintf(err, err_size, "cannot open CA file %s", path);
+        if (err != NULL && err_size > 0) {
+            snprintf(err, err_size, "cannot open CA file %s", path);
+        }
         return -1;
     }
-    memset(&der, 0, sizeof(der));
-    state = 0;
-    added = 0;
-    acc = 0;
-    bits = 0;
+    memset(&st, 0, sizeof(st));
     while (fgets(line, sizeof(line), fp) != NULL) {
-        if (strncmp(line, "-----BEGIN ", 11) == 0) {
-            state = (strncmp(line + 11, "CERTIFICATE-----", 16) == 0
-                     || strncmp(line + 11, "X509 CERTIFICATE-----", 21) == 0) ? 1 : 2;
-            der.len = 0;
-            der.oom = 0;
-            acc = 0;
-            bits = 0;
-        } else if (strncmp(line, "-----END ", 9) == 0) {
-            if (state == 1 && !der.oom && der.len > 0
-                && pqpipe_trust_add_der(tr, der.data, der.len) == 0) {
-                added++;
-            }
-            state = 0;
-        } else if (state == 1 && b64_line(line, &acc, &bits, &der) != 0) {
-            state = 2;                      /* bad base64: skip this object */
-        }
+        pem_feed_line(tr, &st, line);
     }
     fclose(fp);
-    free(der.data);
+    free(st.der.data);
 
-    if (added == 0) {
-        snprintf(err, err_size, "no usable certificates in CA file %s", path);
+    if (st.added == 0) {
+        if (err != NULL && err_size > 0) {
+            snprintf(err, err_size, "no usable certificates in CA file %s", path);
+        }
         return -1;
     }
-    return added;
+    return st.added;
 }

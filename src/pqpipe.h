@@ -110,6 +110,7 @@ typedef struct {
     unsigned char rsec[32], wsec[32];   /* traffic secrets (KeyUpdate) */
     unsigned long rseq[2], wseq[2];     /* 64-bit sequence numbers, 2 x 32 */
     int renc, wenc;
+    unsigned ctrl_recs;             /* consecutive non-data records */
     size_t in_len;                  /* raw bytes in in[] */
     size_t rec_len;                 /* bytes of the record being consumed */
     unsigned char *app;             /* unread application data */
@@ -133,10 +134,10 @@ pqpipe_trust *pqpipe_trust_new(int with_embedded);
 
 /*
  * Add every usable certificate of a PEM file. CA certificates become
- * trust anchors; a non-CA certificate is trusted directly (as a pinned
- * leaf: same subject DN and key). Returns the number added (> 0), or -1
- * with a message in err (err_size bytes, NUL-terminated) if the file
- * cannot be read or holds none.
+ * trust anchors; a non-CA certificate is trusted directly as a pinned
+ * leaf (exact DER SHA-256 match). Returns the number added (> 0), or -1
+ * with a message in err (err_size bytes, NUL-terminated, if err != NULL
+ * and err_size > 0) if the file cannot be read or holds none.
  */
 int pqpipe_trust_add_pem_file(pqpipe_trust *trust, const char *path,
                               char *err, size_t err_size);
@@ -154,8 +155,9 @@ void pqpipe_trust_free(pqpipe_trust *trust);
 
 /*
  * Run the handshake for host (SNI and certificate name) at time now.
- * c must be zeroed. The trust store must outlive the call. Returns 0 or
- * a PQPIPE_E_* code (a fatal alert is sent to the server when it helps).
+ * c is cleared at entry. The trust store must outlive the call. Returns
+ * 0 or a PQPIPE_E_* code (a fatal alert is sent to the server when it
+ * helps).
  */
 int pqpipe_handshake(pqpipe_conn *c, const char *host, pqpipe_read_fn rd,
                      pqpipe_write_fn wr, void *io, const pqpipe_trust *trust,
@@ -184,6 +186,9 @@ int pqpipe_close_notify(pqpipe_conn *c);
 
 /* 1 if open with nothing buffered in either direction. */
 int pqpipe_idle(const pqpipe_conn *c);
+
+/* Wipe keys and secrets from c after the connection is finished. */
+void pqpipe_zero(pqpipe_conn *c);
 
 /* Short English description of an error code. */
 const char *pqpipe_strerror(int err);

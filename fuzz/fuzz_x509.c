@@ -61,7 +61,8 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size)
         off += len;
     }
     pqp_x509_verify_chain(certs, lens, nc, host, 1797120000, g_trust->ta,
-                          g_trust->count, &key, &path, &anchor);
+                          g_trust->pin_sha256, g_trust->count, &key, &path,
+                          &anchor);
     tr = pqpipe_trust_new(0);
     for (i = 0; i < nc; i++) {
         if (pqp_x509_anchor_info(certs[i], lens[i], &dn, &dnl, &key, &ca) == 0) {
@@ -75,11 +76,13 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size)
     anchor = (size_t)-1;
     if (nc > 1) {
         pqp_x509_verify_chain(certs, lens, nc, host, 1797120000, tr->ta,
-                              tr->count, &key, &path, &anchor);
+                              tr->pin_sha256, tr->count, &key, &path, &anchor);
         if (anchor < tr->count) {
             pqp_x509_dn_cn(tr->ta[anchor].dn.data, tr->ta[anchor].dn.len, cn, sizeof cn);
         }
     }
+    /* exercise the PEM / base64 loader directly on raw fuzzer input */
+    pqp_trust_add_pem_buf(tr, data + 1, size - 1);
     pqpipe_trust_free(tr);
     for (i = 0; i < nc; i++) {
         free((void *)copy[i]);

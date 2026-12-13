@@ -7,7 +7,7 @@ its standard output. Source: `src/main.c`.
 ## Synopsis
 
 ```
-pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]
+pqpipe [-v] [-s] [-t SEC] [-c CAFILE] [-n NAME] host[:port]
 pqpipe -V
 pqpipe -h
 ```
@@ -16,10 +16,12 @@ The output of `pqpipe -h` (checked by `make test`):
 
 <!-- usage -->
 ```
-usage: pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]
+usage: pqpipe [-v] [-s] [-t SEC] [-c CAFILE] [-n NAME] host[:port]
   Post-quantum TLS (TLS 1.3, X25519MLKEM768) to host:port (default 443);
   relays stdin to the server and the server to stdout.
   -v         print the negotiated group, cipher and chain to stderr
+  -s         require server close_notify even after stdin ends
+  -t SEC     handshake and connect timeout in seconds (1 to 3600)
   -c CAFILE  also trust the certificates in this PEM file
              (default: $PQPIPE_CA_FILE, if set)
   -n NAME    server name for SNI and certificate check (default: host)
@@ -32,7 +34,7 @@ usage: pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]
 
 | Argument | Meaning |
 |---|---|
-| `host` | Host name to resolve and connect to. 1 to 255 bytes. Also the server name (SNI and certificate check) unless `-n` is given. |
+| `host` | Host name to resolve and connect to. 1 to 255 printable non-whitespace ASCII bytes. Also the server name (SNI and certificate check) unless `-n` is given. |
 | `host:port` | Port 1 to 65535, decimal digits only. Default 443. |
 | `[addr]:port`, `[addr]` | IPv6 address literal in brackets. Needs a build with `IPV6=1` to connect; needs `-n`. |
 
@@ -48,12 +50,14 @@ There is no `--`.
 | Option | Meaning |
 |---|---|
 | `-v` | After the handshake, print three lines about the connection to stderr, and one line when the connection ends. See [Verbose output](#verbose-output). |
-| `-c CAFILE` | Read the PEM file `CAFILE` and **add** its certificates to the four embedded trust anchors. A CA certificate (basicConstraints cA true) becomes a trust anchor. A non-CA certificate is trusted directly as a pinned leaf: the server's leaf must have the same subject DN and public key, and must still be in its validity period and match the name. Overrides `PQPIPE_CA_FILE`. See [certificate rules](certificates.md). |
-| `-n NAME` | Server name sent in SNI and checked against the certificate. 1 to 253 bytes. Required when `host` is an IP address literal. |
+| `-s` | Strict close: require the server's authenticated `close_notify` alert even after stdin ends and pqpipe has sent its own `close_notify`. A plain TCP close fails with exit status 1. |
+| `-t SEC` | Socket timeout in seconds (1 to 3600) applied to TCP connect and the TLS handshake, cleared once the handshake completes. |
+| `-c CAFILE` | Read the PEM file `CAFILE` and **add** its certificates to the four embedded trust anchors. A CA certificate (basicConstraints cA true) becomes a trust anchor. A non-CA certificate is trusted directly as a pinned leaf: the server's leaf DER SHA-256 digest must match it exactly, and it must still be in its validity period and match the name. Overrides `PQPIPE_CA_FILE`. See [certificate rules](certificates.md). |
+| `-n NAME` | Server name sent in SNI and checked against the certificate. 1 to 253 printable non-whitespace ASCII bytes. Required when `host` is an IP address literal. |
 | `-V` | Print `pqpipe 0.1.0-dev` (the `PQPIPE_VERSION` of `pqpipe.h`) to stdout and exit 0. |
 | `-h`, `--help` | Print the usage text to stderr and exit 0. |
 
-`-c` and `-n` need a value; as the last argument they are a usage error.
+`-c`, `-n` and `-t` need a value; as the last argument they are a usage error.
 
 ## Environment
 
@@ -68,14 +72,15 @@ configuration applies to name lookups.
 
 The default build uses `gethostbyname` and connects over IPv4, trying
 each address in turn. A build with `make IPV6=1` uses `getaddrinfo` and
-tries every address family it returns. There is no connect timeout and
-no read timeout: pqpipe waits as long as the operating system does.
+tries every address family it returns. By default there is no connect
+timeout and no read timeout unless `-t SEC` is passed: pqpipe waits as
+long as the operating system does.
 
 ## Standard streams
 
 | Stream | Contents |
 |---|---|
-| stdin | Bytes to send to the server. Read in chunks of up to 16,384 bytes; each chunk is sent at once (one or more TLS records). End of file, or a read error, sends close_notify (see [Closing](#closing)). |
+| stdin | Bytes to send to the server. Read in chunks of up to 16,384 bytes; each chunk is sent at once (one or more TLS records). End of file sends close_notify (see [Closing](#closing)); a read error sends close_notify and exits 1. |
 | stdout | Exactly the application data the server sent, nothing else. Written with blocking writes. |
 | stderr | With `-v`, the verbose lines. On failure, one error line. Nothing else. |
 
@@ -110,9 +115,9 @@ pqpipe: chain: N certificates sent, M verified up to anchor "ANCHOR"; leaf ECDSA
 | `SCHEME` | `ecdsa_secp256r1_sha256` or `ecdsa_secp384r1_sha384`. |
 
 The second line is a stable interface: programs may wait for a complete
-line containing ` TLS 1.3, ` to know that the handshake has finished,
-and read the group name after `group `. See
-[CodeOSX interface](codeosx-interface.md).
+line starting with `pqpipe: TLS 1.3, ` (or containing ` TLS 1.3, `) to
+know that the handshake has finished, and read the group name after
+`group `. See [CodeOSX interface](codeosx-interface.md).
 
 When the connection ends cleanly, `-v` adds one of:
 
@@ -141,13 +146,13 @@ pqpipe: closed by the server (TCP close after our close_notify)
 - **Server's close_notify**: pqpipe sends its own close_notify (if it has
   not yet), and exits 0 at once. Input not yet read from stdin is not
   sent.
-- **TCP close after our close_notify**: accepted as the end; exit 0. Many
-  servers (Cloudflare and Google among them) answer a client's
-  close_notify this way. This end is not authenticated: use your
-  protocol's framing (HTTP `Content-Length` or chunked encoding) to
-  detect truncation. See [Closing a connection](../explanation/closing.md).
-- **TCP close before our close_notify** (stdin still open): an error,
-  `connection closed without close_notify`, exit 1.
+- **TCP close after our close_notify**: accepted as the end (exit 0)
+  unless `-s` is given. Many servers (Cloudflare and Google among them)
+  answer a client's close_notify this way. This end is not authenticated:
+  use `-s` or your protocol's framing (HTTP `Content-Length` or chunked
+  encoding) to detect truncation. See [Closing a connection](../explanation/closing.md).
+- **TCP close before our close_notify** (stdin still open, or with `-s`):
+  an error, `connection closed without close_notify`, exit 1.
 - **stdout closed by its reader** (`EPIPE`, for example `| head`):
   pqpipe sends close_notify and exits 1 without a message.
 
@@ -155,15 +160,16 @@ pqpipe: closed by the server (TCP close after our close_notify)
 
 | Status | When |
 |---|---|
-| 0 | `-V` or `-h`; or the connection ended cleanly: the server sent close_notify, or closed TCP after pqpipe's close_notify. |
+| 0 | `-V` or `-h`; or the connection ended cleanly: the server sent close_notify, or (without `-s`) closed TCP after pqpipe's close_notify. |
 | 1 | Name resolution, connection, TLS, certificate, or relay failure, with one line on stderr; or stdout closed by its reader (no message). |
-| 2 | Usage or configuration error: bad arguments, IP address without `-n`, bad server name, unreadable or useless CA file, out of memory at start. |
+| 2 | Usage or configuration error: bad arguments, IP address without `-n`, bad server name, bad timeout, unreadable or useless CA file, out of memory at start. |
 
 A signal (for example `SIGTERM`) ends pqpipe with the usual signal status.
 
 ## Error messages
 
-Every error is one line on stderr. Errors before the connection starts
+Every error is one line on stderr. Non-printable bytes in echoed
+arguments are replaced with `?`. Errors before the connection starts
 have the form `pqpipe: MESSAGE`; later ones have the form
 `pqpipe: HOST:PORT: MESSAGE`. `MESSAGE` is one of the following. Causes
 and fixes: [Troubleshooting](../how-to/troubleshoot.md).
@@ -172,10 +178,11 @@ Usage and configuration (exit 2):
 
 | Message |
 |---|
-| the usage text (no host, an unknown option, a second host, `-c` or `-n` without a value) |
+| the usage text (no host, an unknown option, a second host, `-c`, `-n` or `-t` without a value) |
 | `bad address: ARG` (an `[` without `]`, or text after `]` other than `:port`) |
-| `bad host name` (empty, or 256 bytes or more) |
+| `bad host name` (empty, 256 bytes or more, or contains whitespace/control characters) |
 | `bad port: PORT` |
+| `bad timeout: SEC` (not 1 to 3600) |
 | `host is an IP address; give the certificate's DNS name with -n: HOST` |
 | `bad server name (1 to 253 characters)` |
 | `out of memory` |
@@ -188,6 +195,7 @@ Connection and TLS (exit 1):
 |---|
 | `cannot resolve host` (with `IPV6=1`: `cannot resolve host: REASON`) |
 | `cannot connect: REASON` (or just `cannot connect`) |
+| `cannot configure socket: REASON` |
 | `I/O error` |
 | `connection closed without close_notify` |
 | `protocol error (malformed or unexpected message)` |
@@ -202,6 +210,7 @@ Connection and TLS (exit 1):
 | `certificate not trusted (no path to a trust anchor)` |
 | `certificate does not match the host name` |
 | `server sent fatal alert N (NAME)` |
+| `read from stdin failed: REASON` |
 | `write to stdout failed: REASON` |
 | `select failed: REASON` |
 

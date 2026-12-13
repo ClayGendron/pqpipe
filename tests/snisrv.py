@@ -10,6 +10,10 @@ def mk(name):
     key = os.path.join(pki, '%s.key' % name)
     if not os.path.exists(ch): return None
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        c.set_ciphers('DEFAULT:@SECLEVEL=0')
+    except ssl.SSLError:
+        pass
     c.load_cert_chain(ch, key)
     ctxs[name] = c
     return c

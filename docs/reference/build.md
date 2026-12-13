@@ -34,6 +34,7 @@ Set them on the command line: `make CC=gcc-16 LTO=0`.
 | `AR`, `RANLIB` | `ar`, `ranlib` | Archive tools for `libpqpipe.a`. |
 | `LTO` | `1` | `0` turns off link-time optimisation of `pqpipe`. |
 | `IPV6` | `0` | `1` defines `PQPIPE_HAVE_GETADDRINFO`: the command resolves with `getaddrinfo` and can connect over IPv6. The default uses `gethostbyname` (IPv4), as Mac OS X 10.0 had. |
+| `TINY` | `0` | `1` drops stack canaries, CET, unwind tables, RELRO/`_FORTIFY_SOURCE` and macOS `__DATA_CONST` for the smallest possible retro binary. Default `0` keeps hardening enabled. |
 | `PREFIX` | `/usr/local` | Install prefix. |
 | `DESTDIR` | empty | Staging root prepended to `PREFIX` for `install` and `uninstall`. |
 | `PYTHON` | `python3` | For `make anchors`. |
@@ -56,16 +57,18 @@ Release objects (`pqpipe`, `libpqpipe.a`):
 
 - `-std=gnu89 $(ARCHFLAGS) $(CFLAGS)`, warnings `-Wall -Wextra -pedantic`
   for pqpipe's own files, `-w` for BearSSL.
-- `-Oz` if accepted, else `-Os`; `-fomit-frame-pointer
-  -ffunction-sections -fdata-sections`; and, if accepted,
-  `-fno-asynchronous-unwind-tables -fno-unwind-tables
-  -fno-stack-protector -fcf-protection=none`.
+- `-Oz` if accepted, else `-Os`; `-ffunction-sections -fdata-sections`.
+- Default (`TINY=0`): `-fstack-protector-strong` (or `-fstack-protector`),
+  and on non-macOS `-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2`. With
+  `TINY=1`: `-fomit-frame-pointer -fno-asynchronous-unwind-tables
+  -fno-unwind-tables -fno-stack-protector -fcf-protection=none`.
 - `pqpipe` only: `-flto` if accepted.
-- Link, macOS: `-dead_strip -no_data_const -exported_symbol _main
-  -no_function_starts`, each only if the linker accepts it; with clang
-  and LTO also `-mllvm -enable-machine-outliner=always -mllvm
-  -tail-merge-size=1`. Other systems: `--gc-sections` and `-s` if
-  accepted.
+- Link, macOS: `-dead_strip -exported_symbol _main -no_function_starts`
+  (plus `-no_data_const` only with `TINY=1`), each only if the linker
+  accepts it; with clang and LTO also `-mllvm
+  -enable-machine-outliner=always -mllvm -tail-merge-size=1`. Other
+  systems: `--gc-sections` and `-s`, plus `-z relro -z now -z
+  noexecstack` when `TINY=0`.
 - Include paths: `-Isrc -isystem vendor/bearssl/inc -Ivendor/mlkem-native
   -Ivendor/mlkem-native/mlkem` (`-isystem` hides BearSSL's `static
   inline` from `-pedantic`).

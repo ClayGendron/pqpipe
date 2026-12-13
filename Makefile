@@ -18,8 +18,9 @@
 #
 # Variables: CC, CFLAGS, LDFLAGS, AR, RANLIB, PYTHON, ARCHFLAGS (e.g.
 # "-arch x86_64 -mmacosx-version-min=10.13"), LTO=0, IPV6=1 (getaddrinfo
-# instead of gethostbyname), PREFIX (default /usr/local), DESTDIR,
-# FUZZ_CC (default: probed by fuzz/cc.sh), FUZZ_TIME (default 60).
+# instead of gethostbyname), TINY=1 (omit stack protector / CET /
+# __DATA_CONST for smallest retro builds), PREFIX (default /usr/local),
+# DESTDIR, FUZZ_CC (default: probed by fuzz/cc.sh), FUZZ_TIME (default 60).
 # Environment for the tests: OPENSSL, REQUIRE_ALL=1, HANG_MARGIN.
 #
 # GNU make 3.81+ (what macOS ships).
@@ -32,6 +33,7 @@ FUZZ_TIME ?= 60
 SIZE_MAX  := 131072
 LTO       ?= 1
 IPV6      ?= 0
+TINY      ?= 0
 PREFIX    ?= /usr/local
 
 B         := build
@@ -63,16 +65,32 @@ STD       := -std=gnu89
 WARN      := -Wall -Wextra -pedantic
 STRICT    := $(STD) -pedantic -Wall -Wextra -Werror
 
-# Release optimisation: smallest code.
+# Release optimisation: small code, with memory-safety hardening enabled by
+# default (TINY=1 drops mitigations for retro / minimal-footprint builds).
 OPT_BASE  := $(call cc-option,-Oz)
 ifeq ($(OPT_BASE),)
 OPT_BASE  := -Os
 endif
-OPT_BASE  += -fomit-frame-pointer -ffunction-sections -fdata-sections
+OPT_BASE  += -ffunction-sections -fdata-sections
+
+ifeq ($(TINY),1)
+OPT_BASE  += -fomit-frame-pointer
 OPT_BASE  += $(call cc-option,-fno-asynchronous-unwind-tables)
 OPT_BASE  += $(call cc-option,-fno-unwind-tables)
 OPT_BASE  += $(call cc-option,-fno-stack-protector)
 OPT_BASE  += $(call cc-option,-fcf-protection=none)
+else
+OPT_SSP   := $(call cc-option,-fstack-protector-strong)
+ifeq ($(OPT_SSP),)
+OPT_SSP   := $(call cc-option,-fstack-protector)
+endif
+OPT_BASE  += $(OPT_SSP)
+ifneq ($(UNAME_S),Darwin)
+ifneq ($(call cc-option,-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2),)
+OPT_BASE  += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+endif
+endif
+endif
 
 ifeq ($(LTO),1)
 OPT_LTO   := $(call cc-option,-flto)
@@ -80,9 +98,11 @@ endif
 
 ifeq ($(UNAME_S),Darwin)
 LD_GC     := $(call ld-option,-Wl$(comma)-dead_strip) \
-             $(call ld-option,-Wl$(comma)-no_data_const) \
              $(call ld-option,-Wl$(comma)-exported_symbol$(comma)_main) \
              $(call ld-option,-Wl$(comma)-no_function_starts)
+ifeq ($(TINY),1)
+LD_GC     += $(call ld-option,-Wl$(comma)-no_data_const)
+endif
 ifneq ($(OPT_LTO),)
 ifneq ($(shell $(CC) --version 2>/dev/null | grep -c clang),0)
 LD_GC     += -Wl,-mllvm,-enable-machine-outliner=always -Wl,-mllvm,-tail-merge-size=1
@@ -90,6 +110,11 @@ endif
 endif
 else
 LD_GC     := $(call ld-option,-Wl$(comma)--gc-sections) $(call ld-option,-s)
+ifneq ($(TINY),1)
+LD_GC     += $(call ld-option,-Wl$(comma)-z$(comma)relro) \
+             $(call ld-option,-Wl$(comma)-z$(comma)now) \
+             $(call ld-option,-Wl$(comma)-z$(comma)noexecstack)
+endif
 endif
 
 ifeq ($(IPV6),1)
@@ -100,7 +125,8 @@ ALL_CFLAGS  = $(ARCHFLAGS) $(STD) $(DEFS) $(CFLAGS)
 
 # The fuzz build (null cipher, ignored verification) and the test hooks
 # must never reach pqpipe or libpqpipe.a.
-ifneq ($(findstring PQPIPE_FUZZ,$(CFLAGS) $(ARCHFLAGS))$(findstring PQPIPE_TEST_HOOK,$(CFLAGS) $(ARCHFLAGS)),)
+GUARD_FLAGS := $(CFLAGS) $(ARCHFLAGS) $(DEFS) $(CPPFLAGS) $(CC)
+ifneq ($(findstring PQPIPE_FUZZ,$(GUARD_FLAGS))$(findstring PQPIPE_TEST_HOOK,$(GUARD_FLAGS)),)
 $(error PQPIPE_FUZZ / PQPIPE_TEST_HOOK are for the fuzz and test targets only)
 endif
 

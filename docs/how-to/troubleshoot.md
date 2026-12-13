@@ -41,6 +41,10 @@ $ pqpipe example.com:0
 pqpipe: bad port: 0
 ```
 
+### `bad timeout: SEC`
+
+The `-t` timeout is not a number from 1 to 3600 seconds.
+
 ### `host is an IP address; give the certificate's DNS name with -n: HOST`
 
 pqpipe checks certificates by DNS name only. Give the name the
@@ -53,7 +57,8 @@ pqpipe: host is an IP address; give the certificate's DNS name with -n: 127.0.0.
 
 ### `bad server name (1 to 253 characters)`
 
-The `-n` value is empty or longer than 253 bytes.
+The `-n` value is empty, longer than 253 bytes, or contains whitespace
+or control characters.
 
 ### `out of memory`
 
@@ -69,7 +74,7 @@ cannot be read. Check the path and permissions. If you did not pass
 
 The file has no PEM certificate pqpipe can use. It must contain
 `-----BEGIN CERTIFICATE-----` blocks with ECDSA P-256, P-384 or RSA
-keys. A DER file must be converted first:
+(2048–4096 bit) keys. A DER file must be converted first:
 
 ```
 $ openssl x509 -inform DER -in ca.cer -out ca.pem
@@ -93,29 +98,41 @@ pqpipe: nonexistent.invalid:443: cannot resolve host
 
 No address accepted the TCP connection. `Connection refused` means
 nothing listens on that port; a long wait then `Operation timed out`
-means a firewall drops the packets. pqpipe has no timeout of its own.
+means a firewall drops the packets. Pass `-t SEC` to set a connect and
+handshake timeout.
 
 ```
 $ pqpipe -n x 127.0.0.1:1
 pqpipe: 127.0.0.1:1: cannot connect: Connection refused
 ```
 
+### `cannot configure socket: REASON`
+
+`fcntl` failed when switching the connected socket to non-blocking mode
+for the relay loop.
+
 ### `I/O error`
 
 Reading from or writing to the socket failed during the session
-(for example, the connection was reset).
+(for example, the connection was reset or the `-t` timeout elapsed).
 
 ### `connection closed without close_notify`
 
-The server closed TCP while pqpipe still had its input open, without
-ending TLS properly. The data received so far may be truncated. Either
-the server or a middlebox dropped the connection, or the server does not
-speak TLS on that port.
+The server closed TCP while pqpipe still had its input open (or `-s`
+was passed), without ending TLS properly. The data received so far may
+be truncated. Either the server or a middlebox dropped the connection,
+or the server does not speak TLS on that port.
 
 ### `select failed: REASON`
 
-The operating system refused the wait for input. This should not
-happen; please report it with the reason.
+The operating system refused the wait for input (for example, the
+socket descriptor exceeded `FD_SETSIZE`). This should not happen;
+please report it with the reason.
+
+### `read from stdin failed: REASON`
+
+Reading from standard input failed during the relay loop. pqpipe sent
+`close_notify` and exited with status 1.
 
 ### `write to stdout failed: REASON`
 

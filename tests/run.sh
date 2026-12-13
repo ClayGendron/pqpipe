@@ -95,10 +95,16 @@ check "usage text has no \" TLS 1.\" (the -v handshake marker)" \
 expect_exit 2 "usage:" -- $BIN -x example.com
 expect_exit 2 "usage:" -- $BIN example.com example.org
 expect_exit 2 "bad port" -- $BIN example.com:99999
+expect_exit 2 "bad port" -- $BIN example.com:4294967739
 expect_exit 2 "bad port" -- $BIN example.com:
+expect_exit 2 "bad timeout" -- $BIN -t 0 example.com
+expect_exit 2 "bad timeout" -- $BIN -t 3601 example.com
+expect_exit 2 "bad timeout" -- $BIN -t abc example.com
+expect_exit 2 "bad host name" -- $BIN "bad TLS 1.3, host"
 expect_exit 2 "IP address" -- $BIN 127.0.0.1:443
 expect_exit 2 "IP address" -- $BIN '[::1]:443'
 expect_exit 2 "bad server name" -- $BIN -n "" example.com
+expect_exit 2 "bad server name" -- $BIN -n "bad TLS 1.3, name" example.com
 expect_exit 2 "cannot open CA file" -- $BIN -c /nonexistent.pem example.com
 expect_exit 2 "cannot open CA file" -- env PQPIPE_CA_FILE=/nonexistent.pem $BIN example.com
 expect_exit 2 "no usable certificates" -- $BIN -c Makefile example.com
@@ -291,7 +297,7 @@ mitm_case pass X25519MLKEM768 OK
 mitm_case pass secp384r1 OK
 mitm_case tamper-ch X25519MLKEM768 "HANDSHAKE_FAIL -4"
 mitm_case tamper-shrand X25519MLKEM768 "HANDSHAKE_FAIL -4"
-mitm_case shver X25519MLKEM768 "HANDSHAKE_FAIL -4"
+mitm_case shver X25519MLKEM768 "HANDSHAKE_FAIL -5"
 # TLS 1.2 ServerHello refused (-5), or the server itself refuses (alert 40)
 mitm_case downgrade13 X25519MLKEM768 "HANDSHAKE_FAIL -5|HANDSHAKE_FAIL -296"
 # forged HRR: transcript differs from the server's (-4); a server without

@@ -72,7 +72,10 @@ classical-authentication limit above.
   its certificate expires.
 - **Traffic analysis.** TLS does not hide the server name (SNI is sent
   in clear), the timing or the sizes of messages.
-- **Truncation when a server closes TCP early.** See
-  [Closing a connection](closing.md).
-- **Trust you add.** Every certificate you give with `-c` or
-  `PQPIPE_CA_FILE` can vouch for any server name.
+- **Truncation when a server closes TCP early (without `-s`).** By
+  default, TCP close after pqpipe has sent its own `close_notify` is
+  accepted for HTTP/1.x compatibility; pass `-s` to require the server's
+  `close_notify`. See [Closing a connection](closing.md).
+- **Trust you add.** Every CA certificate you give with `-c` or
+  `PQPIPE_CA_FILE` can vouch for any server name (a pinned non-CA leaf
+  certificate is matched by its exact DER SHA-256 and its own SAN).
