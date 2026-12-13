@@ -8,11 +8,13 @@
 #   make anchors      regenerate src/anchors_data.h from anchors/*.pem
 #   make fuzz         build the fuzz targets (ASan + UBSan + coverage)
 #   make fuzz-run     run each target for FUZZ_TIME seconds (default 60)
+#   make install      copy pqpipe, libpqpipe.a and pqpipe.h under PREFIX
+#   make uninstall
 #   make clean
 #
 # Variables: CC, CFLAGS, LDFLAGS, ARCHFLAGS (e.g. "-arch x86_64
 # -mmacosx-version-min=10.13"), LTO=0, IPV6=1 (getaddrinfo instead of
-# gethostbyname), FUZZ_CC, FUZZ_TIME.
+# gethostbyname), FUZZ_CC, FUZZ_TIME, PREFIX (default /usr/local), DESTDIR.
 #
 # GNU make 3.81+ (what macOS ships).
 
@@ -27,6 +29,7 @@ FUZZ_TIME ?= 60
 SIZE_MAX  := 131072
 LTO       ?= 1
 IPV6      ?= 0
+PREFIX    ?= /usr/local
 
 B         := build
 UNAME_S   := $(shell uname -s)
@@ -102,7 +105,7 @@ BIN_OBJS  := $(patsubst src/%.c,$(B)/bin/%.o,$(OWN_SRCS)) \
 LIB_OBJS  := $(patsubst src/%.c,$(B)/lib/%.o,$(LIB_SRCS)) \
              $(patsubst vendor/bearssl/src/%.c,$(B)/lib/bearssl/%.o,$(BEAR_SRCS))
 
-.PHONY: all test test-net size warn anchors fuzz fuzz-run clean
+.PHONY: all test test-net size warn anchors fuzz fuzz-run install uninstall clean
 
 all: pqpipe libpqpipe.a
 
@@ -224,6 +227,19 @@ $(F)/fuzz_x509b: fuzz/fuzz_x509.c $(FUZZ_LIB) $(FUZZ_DRV) fuzz/fuzz.h $(HDRS) $(
 
 fuzz-run: fuzz
 	@sh fuzz/run.sh $(FUZZ_TIME)
+
+# mkdir/cp/chmod rather than install(1): same behaviour on Mac OS X 10.0.
+install: all
+	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include
+	cp pqpipe $(DESTDIR)$(PREFIX)/bin/pqpipe
+	chmod 755 $(DESTDIR)$(PREFIX)/bin/pqpipe
+	cp libpqpipe.a $(DESTDIR)$(PREFIX)/lib/libpqpipe.a
+	chmod 644 $(DESTDIR)$(PREFIX)/lib/libpqpipe.a
+	cp src/pqpipe.h $(DESTDIR)$(PREFIX)/include/pqpipe.h
+	chmod 644 $(DESTDIR)$(PREFIX)/include/pqpipe.h
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/pqpipe $(DESTDIR)$(PREFIX)/lib/libpqpipe.a $(DESTDIR)$(PREFIX)/include/pqpipe.h
 
 clean:
 	rm -rf $(B) pqpipe libpqpipe.a pqpipe.dSYM

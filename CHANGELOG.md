@@ -12,6 +12,7 @@ First import, from the TLS 1.3 spike in CodeOSX.
 - `pqpipe` command: relays stdin/stdout over TLS, half-close on end of
   input, `-v`, `-c CAFILE` / `PQPIPE_CA_FILE` (added to the embedded
   roots), `-n NAME`, exit status 0/1/2.
+- `make install` / `make uninstall` (PREFIX, default /usr/local; DESTDIR).
 - `libpqpipe.a` with the public header `pqpipe.h`: trust store, handshake,
   buffered write, read (including non-blocking reads after the
   handshake), close_notify, peer info, error names.

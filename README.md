@@ -56,7 +56,12 @@ that connection is classical only (`-v` shows which group was used).
 make            # pqpipe (size-optimised, LTO) and libpqpipe.a
 make test       # offline test suite (see Tests)
 make size       # prints the binary size, fails above 131072 bytes
+sudo make install   # /usr/local/bin/pqpipe, lib/libpqpipe.a, include/pqpipe.h
 ```
+
+`make install PREFIX=$HOME/.local` installs without sudo; `make uninstall`
+removes the files again. On a Mac too old to download from GitHub over
+HTTPS, download the source on another computer and copy it over.
 
 Requirements: a C compiler and GNU make (the one macOS ships is fine).
 Nothing else; BearSSL and mlkem-native are in `vendor/`.
