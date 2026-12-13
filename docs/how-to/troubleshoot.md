@@ -1,0 +1,245 @@
+# Troubleshoot a failed connection
+
+Find the message pqpipe printed, then follow its section. Every message
+pqpipe can print is listed here. Messages after the first ones start
+with `pqpipe: HOST:PORT:`; that prefix is left out below.
+
+Two quick checks help in most cases:
+
+```
+$ date -u                # is the clock right? certificates depend on it
+$ pqpipe -v example.com </dev/null
+```
+
+If example.com works, pqpipe itself is fine and the problem is the
+server you are trying to reach.
+
+## Usage and configuration (exit status 2)
+
+### The usage text
+
+pqpipe printed its help because an argument was wrong: no host, two
+hosts, an unknown option (`-x`), combined options (`-vn`), or `-c` or
+`-n` without a value. Compare your command with
+[the synopsis](../reference/cli.md#synopsis).
+
+### `bad address: ARG`
+
+A `[` without a closing `]`, or text after `]` other than `:PORT`.
+Write IPv6 addresses as `[2001:db8::1]:443`.
+
+### `bad host name`
+
+The host is empty or longer than 255 bytes.
+
+### `bad port: PORT`
+
+The port is not a number from 1 to 65535.
+
+```
+$ pqpipe example.com:0
+pqpipe: bad port: 0
+```
+
+### `host is an IP address; give the certificate's DNS name with -n: HOST`
+
+pqpipe checks certificates by DNS name only. Give the name the
+certificate was issued for. See [Connect by IP address](connect-by-ip.md).
+
+```
+$ pqpipe 127.0.0.1
+pqpipe: host is an IP address; give the certificate's DNS name with -n: 127.0.0.1
+```
+
+### `bad server name (1 to 253 characters)`
+
+The `-n` value is empty or longer than 253 bytes.
+
+### `out of memory`
+
+pqpipe could not allocate its trust store. Free memory and try again.
+
+### `cannot open CA file PATH`
+
+The file given with `-c`, or in `PQPIPE_CA_FILE`, does not exist or
+cannot be read. Check the path and permissions. If you did not pass
+`-c`, check `echo "$PQPIPE_CA_FILE"`.
+
+### `no usable certificates in CA file PATH`
+
+The file has no PEM certificate pqpipe can use. It must contain
+`-----BEGIN CERTIFICATE-----` blocks with ECDSA P-256, P-384 or RSA
+keys. A DER file must be converted first:
+
+```
+$ openssl x509 -inform DER -in ca.cer -out ca.pem
+```
+
+## Connection (exit status 1)
+
+### `cannot resolve host`
+
+The name lookup failed. Check the spelling and your network. The default
+build looks up IPv4 addresses only: a host with only IPv6 addresses
+needs a build with `make IPV6=1` (then the message includes the
+resolver's reason).
+
+```
+$ pqpipe nonexistent.invalid
+pqpipe: nonexistent.invalid:443: cannot resolve host
+```
+
+### `cannot connect: REASON`
+
+No address accepted the TCP connection. `Connection refused` means
+nothing listens on that port; a long wait then `Operation timed out`
+means a firewall drops the packets. pqpipe has no timeout of its own.
+
+```
+$ pqpipe -n x 127.0.0.1:1
+pqpipe: 127.0.0.1:1: cannot connect: Connection refused
+```
+
+### `I/O error`
+
+Reading from or writing to the socket failed during the session
+(for example, the connection was reset).
+
+### `connection closed without close_notify`
+
+The server closed TCP while pqpipe still had its input open, without
+ending TLS properly. The data received so far may be truncated. Either
+the server or a middlebox dropped the connection, or the server does not
+speak TLS on that port.
+
+### `select failed: REASON`
+
+The operating system refused the wait for input. This should not
+happen; please report it with the reason.
+
+### `write to stdout failed: REASON`
+
+pqpipe could not write to its standard output (for example, the disk is
+full). If the reader of stdout simply went away (`| head`), pqpipe exits
+1 without this message.
+
+## TLS (exit status 1)
+
+### `server sent fatal alert N (NAME)`
+
+The server refused the connection. The most common case:
+
+```
+$ pqpipe github.com
+pqpipe: github.com:443: server sent fatal alert 40 (handshake_failure)
+```
+
+`40 (handshake_failure)` almost always means the server has no
+parameter in common with pqpipe: it supports neither X25519MLKEM768 nor
+secp384r1, or not TLS_CHACHA20_POLY1305_SHA256, or its certificate has
+an RSA key. `70 (protocol_version)` means it does not support TLS 1.3.
+pqpipe cannot connect to such servers; this is by design. See
+[Check that a server supports post-quantum TLS](check-post-quantum.md).
+
+Other alerts (`42 bad_certificate`, `112 unrecognized_name`, ...)
+usually mean the server name is wrong: try `-n` with the name the
+server expects.
+
+### `no common parameters (protocol version, cipher suite or key exchange group)`
+
+The server answered with something pqpipe did not offer: TLS 1.2, a
+different cipher suite or group, or a HelloRetryRequest that asks for a
+group other than secp384r1. As for alert 40, the server cannot do what
+pqpipe requires.
+
+### `server key is not ECDSA P-256/P-384 (RSA server keys need RSA-PSS, unsupported)`
+
+The server's certificate has an RSA key. TLS 1.3 needs RSA-PSS
+signatures for that, and pqpipe has none. Use a server with an ECDSA
+certificate. Many such servers send an alert or an unparseable reply
+first, so you may see `alert 40` or `protocol error` instead.
+
+### `protocol error (malformed or unexpected message)`
+
+The server sent something pqpipe does not accept: a malformed message,
+a CertificateRequest (client certificates are not supported), an
+extension pqpipe did not ask for, or not TLS at all. Some servers with
+RSA certificates answer this way when the client offers no RSA-PSS:
+
+```
+$ pqpipe www.mozilla.org
+pqpipe: www.mozilla.org:443: protocol error (malformed or unexpected message)
+```
+
+If you control the server, check its log. Also check that the port
+really speaks TLS.
+
+### `record authentication failed`
+
+A record did not decrypt. Either the data was changed on the way (an
+attacker or a broken middlebox) or the server has a bug. Try again from
+another network. Do not ignore it if it repeats.
+
+### `server signature (CertificateVerify) invalid`
+
+The server does not hold the private key of its certificate, or the
+handshake was tampered with. Treat this as an attack until you know
+otherwise.
+
+### `server Finished verification failed`
+
+The handshake was tampered with or the server has a bug. Treat this as
+an attack until you know otherwise.
+
+### `cannot read /dev/urandom`
+
+pqpipe needs `/dev/urandom` for its keys. Check that the device exists
+and can be read (`head -c 16 /dev/urandom | od -x`). In a chroot,
+create it.
+
+## Certificates (exit status 1)
+
+### `certificate expired or not yet valid (check the system clock)`
+
+First check your clock (`date -u`). If the clock is right, the server's
+certificate, or one of its intermediates, has expired.
+
+```
+$ pqpipe expired.x2.test-certs.letsencrypt.org
+pqpipe: expired.x2.test-certs.letsencrypt.org:443: certificate expired or not yet valid (check the system clock)
+```
+
+### `certificate not trusted (no path to a trust anchor)`
+
+The server's chain does not lead to one of the
+[four embedded roots](../reference/trust-anchors.md) or to a
+certificate you gave with `-c`.
+
+```
+$ pqpipe valid.ye.test-certs.letsencrypt.org
+pqpipe: valid.ye.test-certs.letsencrypt.org:443: certificate not trusted (no path to a trust anchor)
+```
+
+Causes:
+
+- The site uses another root. Add that root with `-c`; see
+  [Trust a private CA](trust-a-private-ca.md).
+- A TLS-intercepting proxy or antivirus replaces certificates. Add the
+  proxy's CA certificate with `-c`.
+- The server does not send its intermediate certificate, or sends the
+  chain out of order. pqpipe neither fetches nor reorders certificates.
+  Fix the server, or add the intermediate with `-c`.
+
+### `certificate does not match the host name`
+
+The certificate is not for the name pqpipe checked. pqpipe uses only
+the certificate's DNS names (subjectAltName), not its common name. Check
+the name, or pass the right one with `-n`.
+
+### `certificate rejected (malformed, unsupported or constraint violated)`
+
+A certificate broke one of [the rules](../reference/certificates.md):
+for example a CA without basicConstraints, a leaf without serverAuth in
+extKeyUsage, an unknown critical extension (nameConstraints included),
+or an unsupported signature algorithm (RSA-PSS, Ed25519, P-521). If you
+run the CA, reissue the certificate within those rules.

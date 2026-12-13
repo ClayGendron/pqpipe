@@ -2,7 +2,8 @@
 # run.sh - pqpipe offline test suite (make test). Needs no Internet.
 #
 #   1. ML-KEM-768 known answers (ours + upstream gen_KAT hash)
-#   2. unit tests, anchor regeneration, command-line handling, examples
+#   2. unit tests, anchor regeneration, command-line handling, examples,
+#      documentation (tests/docs.sh)
 #   3. local OpenSSL s_server: groups, HRR, refusals, relay, half-close,
 #      KeyUpdate, large transfer, fault hooks, record-level MITM
 #   4. the 31-case X.509 PKI matrix against a Python ssl server
@@ -60,6 +61,12 @@ echo "unit / anchors / command line"
 if out=$($T/unit anchors/*.pem); then ok "$out"; else bad "$out"; fi
 if out=$($T/libcheck); then ok "$out (libpqpipe.a via pqpipe.h alone, -std=c89)"; else bad "libcheck: $out"; fi
 check "examples/fetch.c and examples/spawn.c build with -pedantic -Werror" test -x $T/fetch -a -x $T/spawn
+if sh tests/docs.sh $BIN > "$TMP/docs" 2>&1; then
+    ok "$(cat "$TMP/docs")"
+else
+    cat "$TMP/docs"
+    bad "docs match the code (tests/docs.sh)"
+fi
 if command -v python3 >/dev/null 2>&1; then
     python3 -I scripts/gen_anchors.py anchors/*.pem > "$TMP/anchors_data.h"
     check "src/anchors_data.h regenerates identically from anchors/" \
@@ -80,7 +87,8 @@ expect_exit() {
     fi
 }
 expect_exit 2 "usage:" -- $BIN
-expect_exit 0 "pqpipe 0.1.0-dev" -- $BIN -V
+VERSION=$(sed -n 's/^#define PQPIPE_VERSION "\(.*\)"$/\1/p' "$ROOT/src/pqpipe.h")
+expect_exit 0 "^pqpipe $VERSION\$" -- $BIN -V
 expect_exit 0 "usage:" -- $BIN -h
 check "usage text has no \" TLS 1.\" (the -v handshake marker)" \
     sh -c "! $BIN -h 2>&1 | grep -q ' TLS 1\.'"

@@ -1,0 +1,176 @@
+# Protocol profile
+
+What pqpipe's TLS client sends, accepts and refuses. Source:
+`src/tls.c`. Section numbers refer to RFC 8446 (TLS 1.3); the hybrid
+group is RFC 10024 (formerly draft-ietf-tls-ecdhe-mlkem).
+
+## Summary
+
+| Item | Value |
+|---|---|
+| Version | TLS 1.3 only (0x0304). A TLS 1.2 ServerHello is refused. |
+| Cipher suite | TLS_CHACHA20_POLY1305_SHA256 (0x1303) only |
+| Key exchange | X25519MLKEM768 (0x11EC) in the first ClientHello; secp384r1 (0x0018) only after a HelloRetryRequest asks for it |
+| Never offered | P-256 or X25519 key exchange, any other group, PSK, 0-RTT |
+| Server signature (CertificateVerify) | ecdsa_secp256r1_sha256 (0x0403) with a P-256 leaf, ecdsa_secp384r1_sha384 (0x0503) with a P-384 leaf |
+| Chain signatures | ECDSA P-256/P-384 with SHA-256/384, RSA PKCS#1 v1.5 with SHA-256/384 ([certificate rules](certificates.md)) |
+| Client authentication | not supported |
+| Middlebox compatibility mode | yes (32-byte session id, dummy ChangeCipherSpec) |
+
+## ClientHello
+
+One ClientHello (two after a HelloRetryRequest), built in `build_ch`:
+
+| Field | Value |
+|---|---|
+| legacy_version | 0x0303 |
+| random | 32 bytes from `/dev/urandom` |
+| legacy_session_id | 32 random bytes |
+| cipher_suites | 0x1303 |
+| legacy_compression_methods | null only |
+
+Extensions, in this order:
+
+| Extension | Content |
+|---|---|
+| server_name (0) | one host_name: the server name (1 to 253 bytes) |
+| supported_groups (10) | 0x11EC, 0x0018 |
+| signature_algorithms (13) | 0x0403, 0x0503, 0x0401, 0x0501 (the RSA PKCS#1 entries are for certificates in the chain; no signature_algorithms_cert is sent) |
+| supported_versions (43) | 0x0304 |
+| key_share (51) | one entry: X25519MLKEM768, 1216 bytes (ML-KEM-768 encapsulation key, 1184 bytes, then X25519 public key, 32 bytes); or, in the second ClientHello, secp384r1, 97 bytes (uncompressed point) |
+| cookie (44) | second ClientHello only, if the HelloRetryRequest had one: echoed unchanged |
+
+No other extension is sent: no ALPN, no session tickets, no PSK, no
+early data, no status_request, no padding, no GREASE.
+
+The second ClientHello is the first with the same random and session id,
+the secp384r1 key share instead of the hybrid one, and the cookie added.
+
+## ServerHello
+
+pqpipe requires:
+
+- legacy_session_id_echo equal to the 32 bytes it sent;
+- cipher_suite 0x1303 and null compression;
+- supported_versions with 0x0304;
+- key_share with the offered group and a share of exactly the right
+  size: 1120 bytes for X25519MLKEM768 (ML-KEM ciphertext, 1088 bytes,
+  then X25519 public key, 32 bytes), 97 bytes for secp384r1;
+- no other extension;
+- the ServerHello to end with its record (no further handshake bytes in
+  the same record).
+
+A failure of the first three checks, or a missing supported_versions,
+gives `PQPIPE_E_ALGO` (this is how a TLS 1.2 server shows up). Unknown
+extensions give `PQPIPE_E_PROTO`. Duplicate extensions are not detected
+separately; the later one wins and the transcript covers both.
+
+## HelloRetryRequest
+
+A ServerHello whose random is SHA-256("HelloRetryRequest") is a
+HelloRetryRequest. pqpipe accepts at most one, and only if:
+
+- its key_share selects secp384r1 (2-byte body 0x0018); anything else,
+  including a HelloRetryRequest with no key_share (cookie only), gives
+  `PQPIPE_E_ALGO`;
+- a cookie, if present, is 3 to 4096 bytes;
+- supported_versions is 0x0304; no other extension.
+
+A second HelloRetryRequest gives `PQPIPE_E_PROTO`. The transcript starts
+again with message_hash(ClientHello1) as in section 4.4.1. A dummy
+ChangeCipherSpec is accepted after the HelloRetryRequest.
+
+## Key exchange
+
+- X25519MLKEM768: shared secret = ML-KEM-768 shared secret (32 bytes)
+  then X25519 shared secret (32 bytes), 64 bytes (RFC 10024). ML-KEM
+  decapsulation uses implicit rejection. An all-zero X25519 result is
+  refused (section 7.4.2).
+- secp384r1: the X coordinate of the shared point, 48 bytes. The peer
+  point is validated by BearSSL's `mul`. The private scalar is below the
+  group order (top bit cleared, low bit set, as BearSSL does).
+- Randomness: 208 bytes from `/dev/urandom` per handshake (client random,
+  session id, ML-KEM coins d and z, X25519 key, P-384 key). If it cannot
+  be read the handshake fails with `PQPIPE_E_RANDOM`.
+- Secrets wiped after use: ML-KEM decapsulation key, key shares, random
+  coins, shared secret, handshake and master secrets, handshake traffic
+  secrets. Not wiped: BearSSL hash and HMAC contexts on the stack.
+
+## Key schedule
+
+Section 7.1 with SHA-256 and no PSK. The early secret's derived value is
+the constant `DERIVED0` (the RFC 8448 value). HKDF-Expand-Label outputs
+are at most 32 bytes.
+
+## Encrypted handshake
+
+After the ServerHello, pqpipe expects in order:
+
+| Message | Rules |
+|---|---|
+| EncryptedExtensions | only server_name (0) and supported_groups (10) allowed; anything else is `PQPIPE_E_PROTO` |
+| Certificate | empty certificate_request_context; up to 8 certificates passed to the verifier, the rest ignored (but counted); per-certificate extensions skipped; at least one certificate |
+| CertificateVerify | scheme must match the leaf curve; signature over 64 spaces, "TLS 1.3, server CertificateVerify", 0x00, transcript hash |
+| Finished | 32-byte HMAC compared in constant time |
+
+A CertificateRequest is refused (`PQPIPE_E_PROTO`). A server key that is
+not ECDSA (an RSA server certificate) gives `PQPIPE_E_KEYTYPE`, since
+TLS 1.3 needs RSA-PSS and pqpipe has none.
+
+Then pqpipe sends a dummy ChangeCipherSpec and its Finished, and
+installs the application traffic keys. Keys change only at record
+boundaries: handshake data left in the buffer when a key changes is
+`PQPIPE_E_PROTO`.
+
+## Records
+
+| Rule | Value |
+|---|---|
+| Record header version | major byte must be 3; minor ignored |
+| Ciphertext length | at most 16,640 bytes (2^14 + 256), at least 17 when encrypted |
+| Plaintext length | at most 16,384 bytes |
+| Records sent | at most 16,384 bytes of plaintext; no padding |
+| Nonce | IV XOR 64-bit sequence number; separate read and write sequence numbers, reset at every key change |
+| Inner content type | last non-zero byte of the plaintext; all-zero plaintext refused |
+| Plaintext records | only before the server's keys are in use, and ChangeCipherSpec |
+| ChangeCipherSpec | only the single byte 0x01, only during the handshake |
+| Handshake messages | up to 16,384 bytes each, may span records |
+| Empty application data records | accepted and skipped |
+
+## Alerts
+
+- Received: close_notify ends the read side (`pqpipe_read` returns 0).
+  Every other alert, whatever its level, ends the connection with
+  `PQPIPE_E_ALERT - description`. An alert record that is not exactly
+  2 bytes is `PQPIPE_E_PROTO`.
+- Sent on failure (best effort, never after pqpipe's close_notify, never
+  for I/O errors or received alerts):
+
+| Error | Alert |
+|---|---|
+| `PQPIPE_E_MAC` | 20 bad_record_mac |
+| `PQPIPE_E_PROTO` | 10 unexpected_message |
+| `PQPIPE_E_SIG`, `PQPIPE_E_FINISHED` | 51 decrypt_error |
+| `PQPIPE_E_X509_UNTRUSTED` | 48 unknown_ca |
+| `PQPIPE_E_X509_EXPIRED` | 45 certificate_expired |
+| `PQPIPE_E_X509_NAME`, `PQPIPE_E_X509_BAD` | 42 bad_certificate |
+| anything else | 40 handshake_failure |
+
+- close_notify is sent as a warning-level alert.
+
+## After the handshake
+
+| Message | Handling |
+|---|---|
+| NewSessionTicket (4) | parsed for length, ignored |
+| KeyUpdate (24) | body must be one byte, 0 or 1, and end its record. The read key is updated. If 1 (update_requested) and pqpipe has not sent close_notify: buffered data is flushed, a KeyUpdate(0) is sent under the old key, then the write key is updated. |
+| anything else | `PQPIPE_E_PROTO` |
+| ChangeCipherSpec | `PQPIPE_E_PROTO` |
+
+## Not supported
+
+Session resumption, PSK, 0-RTT, client certificates, ALPN, OCSP
+stapling and other revocation checks, Certificate Transparency, RSA-PSS,
+AES-GCM, P-256 or X25519 key exchange, TLS 1.2 and earlier, record size
+limit, post-handshake authentication, certificate compression, IP
+address SANs, a HelloRetryRequest that does not ask for secp384r1.
