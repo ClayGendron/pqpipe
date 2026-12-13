@@ -39,6 +39,9 @@ UNAME_S   := $(shell uname -s)
 
 # Try a compiler flag; keep it if the compiler accepts it.
 cc-option = $(shell if $(CC) $(ARCHFLAGS) -Werror $(1) -c -x c /dev/null -o /dev/null >/dev/null 2>&1; then echo "$(1)"; fi)
+comma     := ,
+# Try a linker flag the same way (old Mac OS X linkers lack the newer ones).
+ld-option = $(shell if echo 'int main(void){return 0;}' | $(CC) $(ARCHFLAGS) -x c - $(1) -o /dev/null >/dev/null 2>&1; then echo "$(1)"; fi)
 
 # ------------------------------------------------------------------ #
 # Sources                                                             #
@@ -76,15 +79,17 @@ OPT_LTO   := $(call cc-option,-flto)
 endif
 
 ifeq ($(UNAME_S),Darwin)
-LD_GC     := -Wl,-dead_strip -Wl,-no_data_const -Wl,-exported_symbol,_main \
-             -Wl,-no_function_starts
+LD_GC     := $(call ld-option,-Wl$(comma)-dead_strip) \
+             $(call ld-option,-Wl$(comma)-no_data_const) \
+             $(call ld-option,-Wl$(comma)-exported_symbol$(comma)_main) \
+             $(call ld-option,-Wl$(comma)-no_function_starts)
 ifneq ($(OPT_LTO),)
 ifneq ($(shell $(CC) --version 2>/dev/null | grep -c clang),0)
 LD_GC     += -Wl,-mllvm,-enable-machine-outliner=always -Wl,-mllvm,-tail-merge-size=1
 endif
 endif
 else
-LD_GC     := -Wl,--gc-sections -s
+LD_GC     := $(call ld-option,-Wl$(comma)--gc-sections) $(call ld-option,-s)
 endif
 
 ifeq ($(IPV6),1)
