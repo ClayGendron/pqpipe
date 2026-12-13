@@ -1,0 +1,449 @@
+/*
+ * main.c - the pqpipe command
+ *
+ *   pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]
+ *
+ * Connects to host:port (default 443), runs a TLS 1.3 handshake with
+ * X25519MLKEM768 key exchange, then relays stdin to the server and the
+ * server to stdout as plaintext, like `openssl s_client -quiet` or a
+ * TLS netcat. Any program can spawn it as its TLS helper.
+ *
+ * End of stdin sends close_notify (TLS 1.3 half-close) and keeps reading
+ * until the server closes. Exit status: 0 after the server's close_notify
+ * (or, once our close_notify is sent, a plain TCP close: many servers
+ * answer a client's close_notify that way), 1 on any connection or TLS
+ * failure (one line on stderr), 2 on usage or configuration errors.
+ *
+ * Only calls Mac OS X 10.0 already had: gethostbyname, select, fcntl,
+ * read/write (getaddrinfo, for IPv6, with -DPQPIPE_HAVE_GETADDRINFO).
+ *
+ * C89. Compatible with Mac OS X 10.0+ and other POSIX systems.
+ */
+
+#include "pqpipe.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+
+#define PROG "pqpipe"
+
+static pqpipe_conn g_conn;              /* ~49 KB: keep it off the stack */
+static unsigned char g_buf[16384];
+static const char *g_host;
+static const char *g_port;
+
+static void usage(void)
+{
+    fputs("usage: pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]\n"
+          "  TLS 1.3 with X25519MLKEM768 key exchange to host:port (default 443);\n"
+          "  relays stdin to the server and the server to stdout.\n"
+          "  -v         print the negotiated group, cipher and chain to stderr\n"
+          "  -c CAFILE  also trust the certificates in this PEM file\n"
+          "             (default: $PQPIPE_CA_FILE, if set)\n"
+          "  -n NAME    server name for SNI and certificate check (default: host)\n"
+          "  -V         print the version\n", stderr);
+}
+
+/* One line on stderr: "pqpipe: host:port: message". */
+static int die(int status, const char *msg, const char *detail)
+{
+    if (g_host != NULL) {
+        fprintf(stderr, "%s: %s:%s: %s%s%s\n", PROG, g_host, g_port, msg,
+                detail != NULL ? ": " : "", detail != NULL ? detail : "");
+    } else {
+        fprintf(stderr, "%s: %s%s%s\n", PROG, msg,
+                detail != NULL ? ": " : "", detail != NULL ? detail : "");
+    }
+    return status;
+}
+
+static int tls_die(int err)
+{
+    char msg[96];
+
+    if (err <= PQPIPE_E_ALERT) {
+        sprintf(msg, "server sent fatal alert %d (%s)", PQPIPE_E_ALERT - err,
+                pqpipe_alert_name(PQPIPE_E_ALERT - err));
+        return die(1, msg, NULL);
+    }
+    return die(1, pqpipe_strerror(err), NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sockets                                                             */
+/* ------------------------------------------------------------------ */
+
+static void wait_fd(int fd, int for_write)
+{
+    fd_set s;
+
+    FD_ZERO(&s);
+    FD_SET(fd, &s);
+    select(fd + 1, for_write ? NULL : &s, for_write ? &s : NULL, NULL, NULL);
+}
+
+static int sock_rd(void *io, unsigned char *b, size_t n)
+{
+    ssize_t r;
+
+    for (;;) {
+        r = read(*(int *)io, b, n);
+        if (r >= 0) {
+            return (int)r;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return PQPIPE_WOULDBLOCK;
+        }
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+}
+
+/*
+ * Blocking write, also on the non-blocking relay socket. (While it waits
+ * nothing is read, so a server that stops reading until we read would
+ * stall a large upload; request/response protocols are fine.)
+ */
+static int sock_wr(void *io, const unsigned char *b, size_t n)
+{
+    ssize_t r;
+
+    for (;;) {
+        r = write(*(int *)io, b, n);
+        if (r > 0) {
+            return (int)r;
+        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_fd(*(int *)io, 1);
+        } else if (r == 0 || errno != EINTR) {
+            return -1;
+        }
+    }
+}
+
+static int write_all(int fd, const unsigned char *p, size_t n)
+{
+    ssize_t r;
+
+    while (n > 0) {
+        r = write(fd, p, n);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_fd(fd, 1);
+            continue;
+        }
+        if (r <= 0) {
+            return -1;
+        }
+        p += r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+/* 1 if s is an IPv4 or IPv6 address literal (not valid as SNI). */
+static int is_ip_literal(const char *s)
+{
+    size_t i;
+
+    if (strchr(s, ':') != NULL) {
+        return 1;
+    }
+    for (i = 0; s[i] != '\0'; i++) {
+        if ((s[i] < '0' || s[i] > '9') && s[i] != '.') {
+            return 0;
+        }
+    }
+    return i > 0;
+}
+
+/* Connected TCP socket, or -1 (message printed). addr: printable peer. */
+static int tcp_connect(const char *host, const char *port, char *addr,
+                       size_t addr_size)
+{
+    int fd, err;
+#ifdef PQPIPE_HAVE_GETADDRINFO
+    struct addrinfo hints, *ai, *a;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    err = getaddrinfo(host, port, &hints, &ai);
+    if (err != 0) {
+        die(1, "cannot resolve host", gai_strerror(err));
+        return -1;
+    }
+    fd = -1;
+    err = 0;
+    for (a = ai; a != NULL && fd < 0; a = a->ai_next) {
+        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd >= 0 && connect(fd, a->ai_addr, a->ai_addrlen) != 0) {
+            err = errno;
+            close(fd);
+            fd = -1;
+        }
+        if (fd >= 0 && getnameinfo(a->ai_addr, a->ai_addrlen, addr,
+                                   (socklen_t)addr_size, NULL, 0,
+                                   NI_NUMERICHOST) != 0) {
+            addr[0] = '\0';
+        }
+    }
+    freeaddrinfo(ai);
+#else
+    struct hostent *he;
+    struct sockaddr_in sa;
+    int i;
+
+    he = gethostbyname(host);
+    if (he == NULL || he->h_addrtype != AF_INET || he->h_length != 4) {
+        die(1, "cannot resolve host", NULL);
+        return -1;
+    }
+    fd = -1;
+    err = 0;
+    for (i = 0; he->h_addr_list[i] != NULL && fd < 0; i++) {
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((unsigned short)atoi(port));
+        memcpy(&sa.sin_addr, he->h_addr_list[i], 4);
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0 && connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            err = errno;
+            close(fd);
+            fd = -1;
+        }
+        if (fd >= 0) {
+            strncpy(addr, inet_ntoa(sa.sin_addr), addr_size - 1);
+            addr[addr_size - 1] = '\0';
+        }
+    }
+#endif
+    if (fd < 0) {
+        die(1, "cannot connect", err != 0 ? strerror(err) : NULL);
+    }
+    return fd;
+}
+
+/* ------------------------------------------------------------------ */
+/* Relay                                                               */
+/* ------------------------------------------------------------------ */
+
+static int relay(int fd, int verbose)
+{
+    fd_set rs;
+    int in_open, r;
+    ssize_t n;
+
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    in_open = 1;
+    for (;;) {
+        /* Everything the server has sent so far (until it would block). */
+        for (;;) {
+            r = pqpipe_read(&g_conn, g_buf, sizeof(g_buf));
+            if (r > 0) {
+                if (write_all(1, g_buf, (size_t)r) != 0) {
+                    r = errno;
+                    pqpipe_close_notify(&g_conn);
+                    /* EPIPE: the reader went away (| head); nothing to say */
+                    return r == EPIPE ? 1
+                         : die(1, "write to stdout failed", strerror(r));
+                }
+                continue;
+            }
+            if (r == 0) {
+                pqpipe_close_notify(&g_conn);
+                if (verbose) {
+                    fprintf(stderr, "%s: closed by the server (close_notify)\n",
+                            PROG);
+                }
+                return 0;
+            }
+            if (r == PQPIPE_E_EOF && g_conn.wclosed) {
+                /*
+                 * After our close_notify, Cloudflare, Google and others
+                 * close TCP without their own. Not authenticated: the
+                 * application protocol's framing has to catch truncation.
+                 */
+                if (verbose) {
+                    fprintf(stderr, "%s: closed by the server (TCP close "
+                            "after our close_notify)\n", PROG);
+                }
+                return 0;
+            }
+            if (r != PQPIPE_E_WANT) {
+                return tls_die(r);
+            }
+            break;
+        }
+        FD_ZERO(&rs);
+        FD_SET(fd, &rs);
+        if (in_open) {
+            FD_SET(0, &rs);
+        }
+        if (select(fd + 1, &rs, NULL, NULL, NULL) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return die(1, "select failed", strerror(errno));
+        }
+        if (in_open && FD_ISSET(0, &rs)) {
+            n = read(0, g_buf, sizeof(g_buf));
+            if (n > 0) {
+                r = pqpipe_write(&g_conn, g_buf, (size_t)n);
+                if (r == 0) {
+                    r = pqpipe_flush(&g_conn);
+                }
+                if (r != 0) {
+                    return tls_die(r);
+                }
+            } else if (n == 0 || errno != EINTR) {
+                /* End of input: TLS half-close, keep reading. */
+                in_open = 0;
+                r = pqpipe_close_notify(&g_conn);
+                if (r != 0) {
+                    return tls_die(r);
+                }
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                                */
+/* ------------------------------------------------------------------ */
+
+int main(int argc, char **argv)
+{
+    static char host[256], addr[64];
+    const char *ca_file, *name, *arg, *p;
+    char err[300];
+    pqpipe_trust *trust;
+    pqpipe_info *in;
+    int verbose, fd, r, i;
+    long port;
+    size_t hl;
+
+    verbose = 0;
+    ca_file = getenv("PQPIPE_CA_FILE");
+    name = NULL;
+    arg = NULL;
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0) {
+            verbose = 1;
+        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
+            ca_file = argv[++i];
+        } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
+            name = argv[++i];
+        } else if (strcmp(argv[i], "-V") == 0) {
+            puts("pqpipe " PQPIPE_VERSION);
+            return 0;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage();
+            return 0;
+        } else if (argv[i][0] == '-' || arg != NULL) {
+            usage();
+            return 2;
+        } else {
+            arg = argv[i];
+        }
+    }
+    if (arg == NULL) {
+        usage();
+        return 2;
+    }
+
+    /* host[:port], [v6addr]:port */
+    p = NULL;
+    if (arg[0] == '[') {
+        p = strchr(arg, ']');
+        if (p == NULL || (p[1] != '\0' && p[1] != ':')) {
+            return die(2, "bad address", arg);
+        }
+        hl = (size_t)(p - arg - 1);
+        arg++;
+        p = p[1] == ':' ? p + 2 : NULL;
+    } else {
+        p = strchr(arg, ':');
+        if (p != NULL && strchr(p + 1, ':') != NULL) {
+            p = NULL;                       /* bare IPv6 address */
+        }
+        hl = p != NULL ? (size_t)(p - arg) : strlen(arg);
+        p = p != NULL ? p + 1 : NULL;
+    }
+    if (hl == 0 || hl >= sizeof(host)) {
+        return die(2, "bad host name", NULL);
+    }
+    memcpy(host, arg, hl);
+    host[hl] = '\0';
+    g_port = "443";
+    if (p != NULL) {
+        port = strspn(p, "0123456789") == strlen(p) && *p != '\0'
+             ? atol(p) : 0;
+        if (port < 1 || port > 65535) {
+            return die(2, "bad port", p);
+        }
+        g_port = p;
+    }
+    if (name == NULL) {
+        if (is_ip_literal(host)) {
+            return die(2, "host is an IP address; give the certificate's "
+                       "DNS name with -n", host);
+        }
+        name = host;
+    }
+    if (name[0] == '\0' || strlen(name) > 253) {
+        return die(2, "bad server name (1 to 253 characters)", NULL);
+    }
+
+    trust = pqpipe_trust_new(1);
+    if (trust == NULL) {
+        return die(2, "out of memory", NULL);
+    }
+    if (ca_file != NULL && ca_file[0] != '\0'
+        && pqpipe_trust_add_pem_file(trust, ca_file, err, sizeof(err)) < 0) {
+        return die(2, err, NULL);
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    g_host = host;
+    fd = tcp_connect(host, g_port, addr, sizeof(addr));
+    if (fd < 0) {
+        return 1;
+    }
+    r = pqpipe_handshake(&g_conn, name, sock_rd, sock_wr, &fd, trust,
+                         time(NULL));
+    if (r != 0) {
+        return tls_die(r);
+    }
+    if (verbose) {
+        in = &g_conn.info;
+        fprintf(stderr, "%s: connected to %s:%s (%s), name %s\n", PROG, host,
+                g_port, addr, name);
+        fprintf(stderr, "%s: TLS 1.3, TLS_CHACHA20_POLY1305_SHA256, "
+                "group %s (0x%04x)\n", PROG, pqpipe_group_name(in->group),
+                in->group);
+        fprintf(stderr, "%s: chain: %u certificates sent, %u verified up to "
+                "anchor \"%s\"; leaf ECDSA P-%u, signature %s\n", PROG,
+                in->chain_len, in->path_len, in->anchor_cn, in->leaf_bits,
+                in->sig_scheme == 0x0503 ? "ecdsa_secp384r1_sha384"
+                                         : "ecdsa_secp256r1_sha256");
+    }
+    r = relay(fd, verbose);
+    close(fd);
+    pqpipe_trust_free(trust);
+    return r;
+}

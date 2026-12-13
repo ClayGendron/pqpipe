@@ -1,0 +1,22 @@
+# build products
+/build/
+/pqpipe
+/libpqpipe.a
+*.o
+*.a
+*.dSYM/
+*.gcda
+*.gcno
+
+# test and fuzz output (the test PKI is generated in a temp dir)
+*.log
+crash-*
+timeout-*
+leak-*
+oom-*
+
+# private keys and generated certificates must never be committed
+*.key
+*.csr
+
+.DS_Store

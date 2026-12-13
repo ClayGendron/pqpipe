@@ -1,0 +1,31 @@
+mlkem-native v2.1.0 (https://github.com/pq-code-package/mlkem-native),
+vendored for pqpipe.
+
+Source:  https://github.com/pq-code-package/mlkem-native/archive/refs/tags/v2.1.0.tar.gz
+SHA-256: ae8d178cc14c15721644898cbe36234a434568306e8d5e3000e36b538f41d598
+License: Apache-2.0 OR ISC OR MIT (LICENSE)
+
+Kept, unmodified, at their upstream paths:
+  - mlkem/mlkem_native.c, mlkem/mlkem_native.h, mlkem/mlkem_native_config.h
+  - mlkem/src/**  (portable C only: mlkem/src/native/ and
+    mlkem/src/fips202/native/ removed, so no assembly is built;
+    mlkem/mlkem_native_asm.S and mlkem/README.md not copied)
+  - META.yml (holds the kat-sha256 of each parameter set)
+  - test/src/gen_KAT.c, test/src/test_common.h, test/src/test_namespace.h
+  - test/test_vectors/expected_test_vectors.h
+    (the last four are used only by `make test`)
+
+No file has been modified. pqpipe configures the library in
+src/mlkem768.h / src/mlkem768.c: ML-KEM-768, namespace pqpipe_mlkem768,
+deterministic keypair + decapsulation only, internal functions static.
+
+mlkem/src/fips202/keccakf1600.c uses unsigned long long constants, so
+src/mlkem768.c (the one file that includes the library) is compiled with
+-Wno-long-long; everything else in pqpipe builds with
+-std=gnu89 -pedantic -Wall -Wextra -Werror.
+
+`make test` checks the build two ways: tests/kat.c runs upstream's
+expected_test_vectors.h through pqpipe's own configuration, and the
+unmodified test/src/gen_KAT.c (full API, 100 vectors) must hash to the
+ML-KEM-768 kat-sha256 in META.yml:
+8cff42556667edbd0fec7d0b2666d7710d80db71b684f8b4852a37ece2a4c844
