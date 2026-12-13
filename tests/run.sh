@@ -2,7 +2,7 @@
 # run.sh - pqpipe offline test suite (make test). Needs no Internet.
 #
 #   1. ML-KEM-768 known answers (ours + upstream gen_KAT hash)
-#   2. unit tests, anchor regeneration, command-line handling
+#   2. unit tests, anchor regeneration, command-line handling, examples
 #   3. local OpenSSL s_server: groups, HRR, refusals, relay, half-close,
 #      KeyUpdate, large transfer, fault hooks, record-level MITM
 #   4. the 31-case X.509 PKI matrix against a Python ssl server
@@ -59,6 +59,7 @@ fi
 echo "unit / anchors / command line"
 if out=$($T/unit anchors/*.pem); then ok "$out"; else bad "$out"; fi
 if out=$($T/libcheck); then ok "$out (libpqpipe.a via pqpipe.h alone, -std=c89)"; else bad "libcheck: $out"; fi
+check "examples/fetch.c and examples/spawn.c build with -pedantic -Werror" test -x $T/fetch -a -x $T/spawn
 if command -v python3 >/dev/null 2>&1; then
     python3 -I scripts/gen_anchors.py anchors/*.pem > "$TMP/anchors_data.h"
     check "src/anchors_data.h regenerates identically from anchors/" \
@@ -80,6 +81,9 @@ expect_exit() {
 }
 expect_exit 2 "usage:" -- $BIN
 expect_exit 0 "pqpipe 0.1.0-dev" -- $BIN -V
+expect_exit 0 "usage:" -- $BIN -h
+expect_exit 2 "usage:" -- $BIN -x example.com
+expect_exit 2 "usage:" -- $BIN example.com example.org
 expect_exit 2 "bad port" -- $BIN example.com:99999
 expect_exit 2 "bad port" -- $BIN example.com:
 expect_exit 2 "IP address" -- $BIN 127.0.0.1:443
@@ -165,6 +169,17 @@ group_case "server X25519 only: refused" 1 "alert 40 (handshake_failure)" -group
 group_case "server TLS 1.2 only: refused" 1 "alert 70 (protocol_version)" -tls1_2
 group_case "server RSA certificate: refused" 1 "alert 40 (handshake_failure)" -cert rsaleaf.pem -cert_chain int.pem -key rsaleaf.key
 group_case "server ChaCha20 disabled: refused" 1 "alert 40 (handshake_failure)" -ciphersuites TLS_AES_128_GCM_SHA256
+
+# examples/spawn.c: pqpipe as a child process with pipes (as CodeOSX runs it)
+server $GOOD -www -groups X25519MLKEM768
+$T/spawn $BIN 127.0.0.1:$PORT -c $K/cafile.pem -n good.test >"$TMP/out" 2>"$TMP/err"
+got=$?
+stop
+if [ $got -eq 0 ] && grep -q "^HTTP/1.0 200 ok" "$TMP/out" && grep -q "group X25519MLKEM768" "$TMP/err"; then
+    ok "examples/spawn.c: $(head -1 "$TMP/err" | cut -c8-70)"
+else
+    bad "examples/spawn.c: exit $got, $(tail -1 "$TMP/err")"
+fi
 
 # name and trust failures through the command
 server $GOOD -www -groups X25519MLKEM768

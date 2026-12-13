@@ -6,6 +6,7 @@
 #   *.test-certs.letsencrypt.org: valid (ISRG Root X2), expired, untrusted
 #   wrong certificate name   rejected (tlsprobe verify-name hook)
 #   wrong SNI                rejected
+#   examples/fetch.c and examples/spawn.c against real servers
 
 cd "$(dirname "$0")/.." || exit 1
 BIN=./pqpipe
@@ -66,10 +67,17 @@ st=$?
 if [ $st -ne 0 ]; then ok "wrong SNI (wrong-sni.invalid at api.anthropic.com): exit $st, $(cut -d: -f4- "$TMP/err" | cut -c2-)"
 else bad "wrong SNI accepted"; fi
 
-if build/test/libcheck api.anthropic.com > "$TMP/out" 2>&1 && grep -q "^\[X25519MLKEM768" "$TMP/out"; then
-    ok "library example (tests/libcheck.c): $(head -1 "$TMP/out") $(sed -n 2p "$TMP/out" | tr -d '\r')"
+if build/test/fetch api.anthropic.com >"$TMP/out" 2>"$TMP/err" \
+   && grep -q "X25519MLKEM768" "$TMP/err" && grep -q "^HTTP/1.1 " "$TMP/out"; then
+    ok "examples/fetch.c: $(head -1 "$TMP/err" | cut -c8-) $(head -1 "$TMP/out" | tr -d '\r')"
 else
-    bad "library example: $(head -2 "$TMP/out")"
+    bad "examples/fetch.c: $(tail -1 "$TMP/err")"
+fi
+if build/test/spawn "$PWD/pqpipe" example.com >"$TMP/out" 2>"$TMP/err" \
+   && grep -q "group X25519MLKEM768" "$TMP/err" && grep -q "^HTTP/1.1 200" "$TMP/out"; then
+    ok "examples/spawn.c: $(head -1 "$TMP/err" | cut -c8-)"
+else
+    bad "examples/spawn.c: $(tail -1 "$TMP/err")"
 fi
 
 echo "result: $PASS passed, $FAIL failed"

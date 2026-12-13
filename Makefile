@@ -188,10 +188,22 @@ $(T)/libcheck: tests/libcheck.c src/pqpipe.h libpqpipe.a
 	@mkdir -p $(T)
 	$(CC) $(ARCHFLAGS) -std=c89 -pedantic -Wall -Wextra -Werror -o $@ tests/libcheck.c libpqpipe.a
 
-test: all warn $(T)/kat $(T)/gen_kat $(T)/tlsprobe $(T)/unit $(T)/libcheck
+# The examples, built as their users would: strict, public header only.
+EX_FLAGS   = $(ARCHFLAGS) $(STD) -pedantic -Wall -Wextra -Werror
+
+$(T)/fetch: examples/fetch.c src/pqpipe.h libpqpipe.a
+	@mkdir -p $(T)
+	$(CC) $(EX_FLAGS) -Isrc -o $@ examples/fetch.c libpqpipe.a
+
+$(T)/spawn: examples/spawn.c
+	@mkdir -p $(T)
+	$(CC) $(EX_FLAGS) -o $@ examples/spawn.c
+
+test: all warn $(T)/kat $(T)/gen_kat $(T)/tlsprobe $(T)/unit $(T)/libcheck \
+      $(T)/fetch $(T)/spawn
 	@sh tests/run.sh
 
-test-net: pqpipe $(T)/tlsprobe $(T)/libcheck
+test-net: pqpipe $(T)/tlsprobe $(T)/fetch $(T)/spawn
 	@sh tests/net.sh
 
 # ------------------------------------------------------------------ #
