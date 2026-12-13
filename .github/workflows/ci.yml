@@ -8,12 +8,13 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Tools
         run: |
           brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
           echo "OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+          sw_vers
           cc --version | head -1
           "$(brew --prefix openssl@3)/bin/openssl" version
           python3 --version
@@ -26,12 +27,25 @@ jobs:
 
       - name: Offline tests
         run: make test REQUIRE_ALL=1
-        env:
-          REQUIRE_ALL: "1"
 
       - name: Size
         run: make size
 
-      - name: Fuzz (build + 20 s per target)
-        timeout-minutes: 10
+      - name: Install and uninstall
+        run: |
+          make install DESTDIR="$RUNNER_TEMP/root" PREFIX=/usr/local
+          "$RUNNER_TEMP/root/usr/local/bin/pqpipe" -V
+          make uninstall DESTDIR="$RUNNER_TEMP/root" PREFIX=/usr/local
+          test -z "$(find "$RUNNER_TEMP/root" -type f)"
+
+      # GCC 15's and Apple clang 17's ASan runtimes hang before main() on
+      # macOS 26; Homebrew's current GCC (16) does not. fuzz/cc.sh probes
+      # each compiler and make fuzz uses the first that works.
+      - name: Fuzz compiler
+        run: |
+          brew install gcc
+          sh fuzz/cc.sh
+
+      - name: Fuzz (1 s smoke run, then 20 s per target)
+        timeout-minutes: 15
         run: make fuzz-run FUZZ_TIME=20

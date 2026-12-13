@@ -132,7 +132,9 @@ static void on_signal(int sig)
 {
     save_current(sig == SIGALRM ? "timeout" : "crash");
     if (sig == SIGALRM) {
-        fprintf(stderr, "==FUZZ== timeout: one input ran too long\n");
+        /* -timeout, or fuzz/run.sh's watchdog (maybe outside any input) */
+        fprintf(stderr, g_cur != NULL ? "==FUZZ== timeout: one input ran too long\n"
+                                      : "==FUZZ== SIGALRM outside an input\n");
         _exit(70);
     }
     signal(sig, SIG_DFL);

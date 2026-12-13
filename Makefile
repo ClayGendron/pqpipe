@@ -22,9 +22,6 @@ CC        ?= cc
 AR        ?= ar
 RANLIB    ?= ranlib
 PYTHON    ?= python3
-# Fuzzing compiler: Homebrew GCC if present (Apple clang 17's ASan runtime
-# hangs at startup on macOS 26), else $(CC).
-FUZZ_CC   ?= $(firstword $(shell ls /opt/homebrew/bin/gcc-[0-9]* /usr/local/bin/gcc-[0-9]* 2>/dev/null | sort -t- -k2 -n -r) $(CC))
 FUZZ_TIME ?= 60
 SIZE_MAX  := 131072
 LTO       ?= 1
@@ -57,7 +54,7 @@ STD       := -std=gnu89
 WARN      := -Wall -Wextra -pedantic
 STRICT    := $(STD) -pedantic -Wall -Wextra -Werror
 
-# Release optimisation (the spike's build.sh): smallest code.
+# Release optimisation: smallest code.
 OPT_BASE  := $(call cc-option,-Oz)
 ifeq ($(OPT_BASE),)
 OPT_BASE  := -Os
@@ -105,7 +102,7 @@ BIN_OBJS  := $(patsubst src/%.c,$(B)/bin/%.o,$(OWN_SRCS)) \
 LIB_OBJS  := $(patsubst src/%.c,$(B)/lib/%.o,$(LIB_SRCS)) \
              $(patsubst vendor/bearssl/src/%.c,$(B)/lib/bearssl/%.o,$(BEAR_SRCS))
 
-.PHONY: all test test-net size warn anchors fuzz fuzz-run install uninstall clean
+.PHONY: all help test test-net size warn anchors fuzz fuzz-run install uninstall clean FORCE
 
 all: pqpipe libpqpipe.a
 
@@ -202,6 +199,21 @@ test-net: pqpipe $(T)/tlsprobe $(T)/libcheck
 # ------------------------------------------------------------------ #
 
 F         := $(B)/fuzz
+
+# Fuzzing compiler: the first one whose sanitizer runtime starts (fuzz/cc.sh
+# tries Homebrew GCC newest first, then $(CC)). GCC 15's and Apple clang
+# 17's ASan runtimes hang before main() on macOS 26. FUZZ_CC=... skips the
+# probe. Only evaluated when a fuzz goal is on the command line.
+ifneq ($(filter fuzz fuzz-run,$(MAKECMDGOALS)),)
+ifeq ($(origin FUZZ_CC),undefined)
+FUZZ_CC := $(shell sh fuzz/cc.sh $(CC))
+ifeq ($(FUZZ_CC),)
+$(error no compiler with a working ASan + UBSan runtime (see above); set FUZZ_CC)
+endif
+endif
+endif
+FUZZ_CC   ?= $(CC)
+
 FUZZ_SAN  := -fsanitize=address,undefined -fno-sanitize-recover=undefined -g -O1
 FUZZ_COV  := -fsanitize-coverage=trace-pc
 FUZZ_FLAGS = $(FUZZ_SAN) $(STD) -w $(INC) -Ivendor/bearssl/src
@@ -210,8 +222,13 @@ FUZZ_DRV  := fuzz/driver.c fuzz/common.c
 
 fuzz: $(F)/fuzz_pq $(F)/fuzz_pq_real $(F)/fuzz_x509b
 
+# Rebuild the fuzz targets when the fuzzing compiler changes.
+$(F)/cc: FORCE
+	@mkdir -p $(F)
+	@echo '$(FUZZ_CC)' | cmp -s - $@ || echo '$(FUZZ_CC)' > $@
+
 # fuzz_pq: null cipher, fixed randomness, verification failures ignored
-$(F)/fuzz_pq: fuzz/fuzz_tls.c $(FUZZ_LIB) $(FUZZ_DRV) fuzz/fuzz.h $(HDRS)
+$(F)/fuzz_pq: fuzz/fuzz_tls.c $(FUZZ_LIB) $(FUZZ_DRV) fuzz/fuzz.h $(HDRS) $(F)/cc
 	@mkdir -p $(F)
 	$(FUZZ_CC) $(FUZZ_FLAGS) -c fuzz/driver.c -o $(F)/driver.o
 	$(FUZZ_CC) $(FUZZ_FLAGS) -c fuzz/common.c -o $(F)/common.o
