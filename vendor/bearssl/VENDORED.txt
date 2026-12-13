@@ -1,34 +1,43 @@
 BearSSL 0.6 (https://bearssl.org/), vendored for pqpipe.
 
-Origin: the copy vendored in CodeOSX (BearSSL 0.6 release sources, no file
-modified), trimmed further for pqpipe.
-License: MIT (LICENSE.txt, Copyright (c) 2016 Thomas Pornin).
+Source:  https://bearssl.org/bearssl-0.6.tar.gz
+SHA-256: 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
+         (of the tarball downloaded on 2026-12-13; bearssl.org publishes a
+         detached signature, bearssl-0.6.tar.gz.asc, not a hash)
+License: MIT (LICENSE.txt, Copyright (c) 2016 Thomas Pornin)
 
-Kept, unmodified:
+Every file kept is byte-identical to the one in the tarball, at the same
+path below bearssl-0.6/. Kept:
   - LICENSE.txt, README.txt
   - inc/*.h (all public headers)
   - src/inner.h, src/config.h
-  - the 38 sources pqpipe links (found by linking the spike against an
-    archive of every BearSSL source and listing the members the linker
-    pulled in):
-      codec/   ccopy dec32be dec64be enc32be enc64be
-      ec/      ec_c25519_i31 ec_prime_i31 ec_secp256r1 ec_secp384r1
-               ec_secp521r1 ecdsa_atr ecdsa_i31_bits ecdsa_i31_vrfy_asn1
-               ecdsa_i31_vrfy_raw
-      hash/    sha2big sha2small
-      int/     i31_add i31_bitlen i31_decmod i31_decode i31_encode
-               i31_fmont i31_iszero i31_modpow i31_modpow2 i31_montmul
-               i31_muladd i31_ninv31 i31_rshift i31_sub i31_tmont
-               i32_div32
-      mac/     hmac
-      rsa/     rsa_i31_pkcs1_vrfy rsa_i31_pub rsa_pkcs1_sig_unpad
+  - the 38 sources pqpipe links:
+      codec/     ccopy dec32be dec64be enc32be enc64be
+      ec/        ec_c25519_i31 ec_prime_i31 ec_secp256r1 ec_secp384r1
+                 ec_secp521r1 ecdsa_atr ecdsa_i31_bits ecdsa_i31_vrfy_asn1
+                 ecdsa_i31_vrfy_raw
+      hash/      sha2big sha2small
+      int/       i31_add i31_bitlen i31_decmod i31_decode i31_encode
+                 i31_fmont i31_iszero i31_modpow i31_modpow2 i31_montmul
+                 i31_muladd i31_ninv31 i31_rshift i31_sub i31_tmont
+                 i32_div32
+      mac/       hmac
+      rsa/       rsa_i31_pkcs1_vrfy rsa_i31_pub rsa_pkcs1_sig_unpad
       symcipher/ chacha20_ct poly1305_ctmul
+    (the members a linker pulls in from an archive of every BearSSL
+    source when it links pqpipe; ec_secp521r1 comes with ec_prime_i31,
+    which holds all three curves)
 
 Removed: every other source file (the SSL engine, X.509 engines, PEM
 decoder, other ciphers and backends), the upstream tests, tools, samples,
 T0 compiler and build system. The Makefile compiles vendor/bearssl/src/*/*.c.
-If a future change needs another primitive, copy its file from the BearSSL
-0.6 release unmodified and list it here.
+If a change needs another primitive, copy its file unmodified from the
+same tarball and list it here.
 
 The headers are included with -isystem: they use `static inline`, which
 -std=gnu89 -pedantic would otherwise flag in every file that includes them.
+
+To check this copy against the tarball:
+  tar xzf bearssl-0.6.tar.gz
+  cd vendor/bearssl && for f in $(find . -type f ! -name VENDORED.txt); do
+      cmp -s "$f" "../../bearssl-0.6/$f" || echo "differs: $f"; done

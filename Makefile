@@ -1,20 +1,26 @@
 # pqpipe - TLS 1.3 client with X25519MLKEM768
 #
 #   make              pqpipe (size-optimised, LTO) and libpqpipe.a (no LTO)
-#   make test         offline tests (KATs, CLI, local openssl/python servers)
-#   make test-net     online tests (api.anthropic.com, Let's Encrypt test sites)
+#   make help         this text
+#   make test         offline tests (KATs, unit, CLI, examples, docs, local
+#                     OpenSSL and Python servers, X.509 matrix)
+#   make test-net     online tests (api.anthropic.com, example.com, Let's
+#                     Encrypt test sites)
 #   make size         print the binary size; fail above 131072 bytes
 #   make warn         strict C89 warning check of pqpipe's own sources
 #   make anchors      regenerate src/anchors_data.h from anchors/*.pem
 #   make fuzz         build the fuzz targets (ASan + UBSan + coverage)
-#   make fuzz-run     run each target for FUZZ_TIME seconds (default 60)
-#   make install      copy pqpipe, libpqpipe.a and pqpipe.h under PREFIX
-#   make uninstall
-#   make clean
+#   make fuzz-run     smoke-run, then run each target for FUZZ_TIME seconds
+#   make install      copy pqpipe, libpqpipe.a, pqpipe.h and the licenses
+#                     under DESTDIR/PREFIX
+#   make uninstall    remove what make install copied
+#   make clean        remove build/, pqpipe and libpqpipe.a
 #
-# Variables: CC, CFLAGS, LDFLAGS, ARCHFLAGS (e.g. "-arch x86_64
-# -mmacosx-version-min=10.13"), LTO=0, IPV6=1 (getaddrinfo instead of
-# gethostbyname), FUZZ_CC, FUZZ_TIME, PREFIX (default /usr/local), DESTDIR.
+# Variables: CC, CFLAGS, LDFLAGS, AR, RANLIB, PYTHON, ARCHFLAGS (e.g.
+# "-arch x86_64 -mmacosx-version-min=10.13"), LTO=0, IPV6=1 (getaddrinfo
+# instead of gethostbyname), PREFIX (default /usr/local), DESTDIR,
+# FUZZ_CC (default: probed by fuzz/cc.sh), FUZZ_TIME (default 60).
+# Environment for the tests: OPENSSL, REQUIRE_ALL=1, HANG_MARGIN.
 #
 # GNU make 3.81+ (what macOS ships).
 
@@ -105,6 +111,9 @@ LIB_OBJS  := $(patsubst src/%.c,$(B)/lib/%.o,$(LIB_SRCS)) \
 .PHONY: all help test test-net size warn anchors fuzz fuzz-run install uninstall clean FORCE
 
 all: pqpipe libpqpipe.a
+
+help:
+	@sed -n '3,/^# GNU make/s/^# \{0,1\}//p' Makefile
 
 pqpipe: $(BIN_OBJS)
 	$(CC) $(ARCHFLAGS) $(OPT_BASE) $(OPT_LTO) -o $@ $(BIN_OBJS) $(LD_GC) $(LDFLAGS)
@@ -258,17 +267,27 @@ fuzz-run: fuzz
 	@sh fuzz/run.sh $(FUZZ_TIME)
 
 # mkdir/cp/chmod rather than install(1): same behaviour on Mac OS X 10.0.
+# The binary and the library contain BearSSL and mlkem-native, so their
+# licenses go along (share/doc/pqpipe).
+DOC       := $(DESTDIR)$(PREFIX)/share/doc/pqpipe
+
 install: all
-	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include
+	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include $(DOC)
 	cp pqpipe $(DESTDIR)$(PREFIX)/bin/pqpipe
 	chmod 755 $(DESTDIR)$(PREFIX)/bin/pqpipe
 	cp libpqpipe.a $(DESTDIR)$(PREFIX)/lib/libpqpipe.a
 	chmod 644 $(DESTDIR)$(PREFIX)/lib/libpqpipe.a
 	cp src/pqpipe.h $(DESTDIR)$(PREFIX)/include/pqpipe.h
 	chmod 644 $(DESTDIR)$(PREFIX)/include/pqpipe.h
+	cp LICENSE $(DOC)/LICENSE
+	cp vendor/bearssl/LICENSE.txt $(DOC)/LICENSE.BearSSL
+	cp vendor/mlkem-native/LICENSE $(DOC)/LICENSE.mlkem-native
+	chmod 644 $(DOC)/LICENSE $(DOC)/LICENSE.BearSSL $(DOC)/LICENSE.mlkem-native
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/pqpipe $(DESTDIR)$(PREFIX)/lib/libpqpipe.a $(DESTDIR)$(PREFIX)/include/pqpipe.h
+	rm -f $(DOC)/LICENSE $(DOC)/LICENSE.BearSSL $(DOC)/LICENSE.mlkem-native
+	rmdir $(DOC) 2>/dev/null || true
 
 clean:
 	rm -rf $(B) pqpipe libpqpipe.a pqpipe.dSYM
