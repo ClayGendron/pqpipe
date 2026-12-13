@@ -14,7 +14,7 @@ $ make && sudo make install
 ```
 
 CodeOSX looks for `pqpipe` in `CODEOSX_PQPIPE` (a full path), then in
-each directory of `PATH`, then in `/usr/local/bin` and
+each absolute directory of `PATH`, then in `/usr/local/bin` and
 `/opt/homebrew/bin`. With a copy somewhere else:
 
 ```
@@ -42,7 +42,7 @@ see an error instead, see [Troubleshooting](troubleshoot.md).
 
 | Value | CodeOSX uses |
 |---|---|
-| `auto` (default) | the Mac's TLS; pqpipe for the rest of the session if the Mac's TLS fails in TLS itself on the first connection |
+| `auto` (default) | the Mac's TLS; pqpipe for the rest of the session if the Mac's TLS fails in TLS itself before any connection through it has worked |
 | `pqpipe` | always pqpipe |
 | `system` | never pqpipe |
 
