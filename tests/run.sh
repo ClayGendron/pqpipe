@@ -240,7 +240,7 @@ else
     bad "3 MB download differs ($(wc -c < "$TMP/big.out") bytes): $(tail -1 "$TMP/err")"
 fi
 
-head -c 1000000 /dev/urandom | od -An -tx1 | tr -d ' \n' | fold -w 1000 > "$TMP/up.txt"
+(head -c 1000000 /dev/urandom | od -An -tx1 | tr -d ' \n'; printf '\n') | fold -w 1000 > "$TMP/up.txt"
 server $GOOD -rev -groups X25519MLKEM768
 $PQ 127.0.0.1:$PORT < "$TMP/up.txt" 2>"$TMP/err" > "$TMP/up.out"
 got=$?
