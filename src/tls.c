@@ -1028,7 +1028,7 @@ int pqpipe_read(pqpipe_conn *t, void *buf, size_t len)
 
     while (t->app_len == 0) {
         if (t->state != 1) {
-            return t->state == 2 ? 0 : t->err;
+            return t->state == 2 ? 0 : t->state == 3 ? t->err : PQPIPE_E_IO;
         }
         type = rec_next(t, &b, &n);
         if (type == PQPIPE_E_WANT) {

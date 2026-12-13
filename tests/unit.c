@@ -87,6 +87,8 @@ int main(int argc, char **argv)
     memset(&c, 0, sizeof(c));
     CHECK(pqpipe_close_notify(&c) == PQPIPE_E_IO);
     CHECK(pqpipe_write(&c, "x", 1) == PQPIPE_E_IO);
+    CHECK(pqpipe_flush(&c) == PQPIPE_E_IO);
+    CHECK(pqpipe_read(&c, err, sizeof(err)) == PQPIPE_E_IO);
 
     /* open connection (plaintext records: keys not installed) */
     memset(&c, 0, sizeof(c));
