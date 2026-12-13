@@ -75,6 +75,10 @@ int main(int argc, char **argv)
     CHECK(strstr(pqpipe_strerror(PQPIPE_E_X509_UNTRUSTED), "not trusted") != NULL);
     CHECK(strstr(pqpipe_strerror(PQPIPE_E_X509_NAME), "host name") != NULL);
     CHECK(strstr(pqpipe_strerror(PQPIPE_E_ALERT - 40), "alert") != NULL);
+    /* " TLS 1." on stderr means "handshake done" to CodeOSX (main.c) */
+    for (r = 0; r >= PQPIPE_E_X509_NAME; r--) {
+        CHECK(strstr(pqpipe_strerror(r), " TLS 1.") == NULL);
+    }
 
     /* x509: nothing to verify */
     {

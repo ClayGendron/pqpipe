@@ -40,6 +40,12 @@
 
 #define PROG "pqpipe"
 
+/*
+ * Programs that run pqpipe -v (CodeOSX) take the first stderr line with
+ * " TLS 1." in it as "handshake done". Only the line printed after the
+ * handshake may contain that text: not the usage, not an error message.
+ */
+
 static pqpipe_conn g_conn;              /* ~49 KB: keep it off the stack */
 static unsigned char g_buf[16384];
 static const char *g_host;
@@ -48,7 +54,7 @@ static const char *g_port;
 static void usage(void)
 {
     fputs("usage: pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]\n"
-          "  TLS 1.3 with X25519MLKEM768 key exchange to host:port (default 443);\n"
+          "  Post-quantum TLS (TLS 1.3, X25519MLKEM768) to host:port (default 443);\n"
           "  relays stdin to the server and the server to stdout.\n"
           "  -v         print the negotiated group, cipher and chain to stderr\n"
           "  -c CAFILE  also trust the certificates in this PEM file\n"

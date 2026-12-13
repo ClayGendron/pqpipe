@@ -1111,7 +1111,7 @@ const char *pqpipe_strerror(int err)
     case PQPIPE_E_EOF:          return "connection closed without close_notify";
     case PQPIPE_E_PROTO:        return "protocol error (malformed or unexpected message)";
     case PQPIPE_E_MAC:          return "record authentication failed";
-    case PQPIPE_E_ALGO:         return "no common TLS 1.3 parameters (version, cipher suite or key exchange group)";
+    case PQPIPE_E_ALGO:         return "no common parameters (protocol version, cipher suite or key exchange group)";
     case PQPIPE_E_SIG:          return "server signature (CertificateVerify) invalid";
     case PQPIPE_E_FINISHED:     return "server Finished verification failed";
     case PQPIPE_E_RANDOM:       return "cannot read /dev/urandom";

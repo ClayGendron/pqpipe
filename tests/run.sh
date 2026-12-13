@@ -82,6 +82,8 @@ expect_exit() {
 expect_exit 2 "usage:" -- $BIN
 expect_exit 0 "pqpipe 0.1.0-dev" -- $BIN -V
 expect_exit 0 "usage:" -- $BIN -h
+check "usage text has no \" TLS 1.\" (the -v handshake marker)" \
+    sh -c "! $BIN -h 2>&1 | grep -q ' TLS 1\.'"
 expect_exit 2 "usage:" -- $BIN -x example.com
 expect_exit 2 "usage:" -- $BIN example.com example.org
 expect_exit 2 "bad port" -- $BIN example.com:99999
