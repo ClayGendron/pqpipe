@@ -2,6 +2,7 @@
  * main.c - the pqpipe command
  *
  *   pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]
+ *   pqpipe -V | -h
  *
  * Connects to host:port (default 443), runs a TLS 1.3 handshake with
  * X25519MLKEM768 key exchange, then relays stdin to the server and the
@@ -53,7 +54,8 @@ static void usage(void)
           "  -c CAFILE  also trust the certificates in this PEM file\n"
           "             (default: $PQPIPE_CA_FILE, if set)\n"
           "  -n NAME    server name for SNI and certificate check (default: host)\n"
-          "  -V         print the version\n", stderr);
+          "  -V         print the version\n"
+          "  -h         print this help\n", stderr);
 }
 
 /* One line on stderr: "pqpipe: host:port: message". */

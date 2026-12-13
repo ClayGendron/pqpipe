@@ -2,7 +2,9 @@
 # pki_matrix.sh PROBE PORT PKIDIR : the 31-case X.509 edge-case matrix
 # against tests/snisrv.py (which picks the chain by SNI). Expected result
 # per case: OK, or the handshake error (-17 bad, -18 expired, -19
-# untrusted, -20 name). Exits nonzero on any mismatch.
+# untrusted, -20 name). OK means the handshake passed and the whole
+# 186-byte response arrived; snisrv.py then closes without close_notify,
+# so tlsprobe prints READ_FAIL -2 for those. Exits nonzero on any mismatch.
 P=$1; PORT=$2; K=$3
 pass=0; fail=0
 t() { # name cafile expect [verify-name]

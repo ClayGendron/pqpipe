@@ -1,7 +1,8 @@
-# snisrv.py PORT PKIDIR [tls12|any] : test HTTPS server, picks the chain by SNI (<name>.test -> chain_<name>.pem)
+# snisrv.py PORT PKIDIR : test HTTPS server for tests/pki_matrix.sh. Picks the
+# chain by SNI (<name>.test -> chain_<name>.pem), answers one request with a
+# 186-byte HTTP 401 response, then closes TCP without close_notify.
 import socket, ssl, sys, threading, os
 port, pki = int(sys.argv[1]), sys.argv[2]
-mode = sys.argv[3] if len(sys.argv) > 3 else 'any'
 ctxs = {}
 def mk(name):
     if name in ctxs: return ctxs[name]
@@ -9,7 +10,6 @@ def mk(name):
     key = os.path.join(pki, '%s.key' % name)
     if not os.path.exists(ch): return None
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    if mode == 'tls12': c.maximum_version = ssl.TLSVersion.TLSv1_2
     c.load_cert_chain(ch, key)
     ctxs[name] = c
     return c

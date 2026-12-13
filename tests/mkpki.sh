@@ -1,7 +1,8 @@
 #!/bin/sh
 # mkpki.sh DIR : generate the X.509 edge-case test PKI into DIR (keys,
 # certificates, server chains, CA files). Run-time only: nothing generated
-# here is ever committed. Needs OpenSSL 3.4+ ($OPENSSL; -not_before/-not_after).
+# here is ever committed. Needs OpenSSL 3.4+ for -not_before/-not_after
+# ($OPENSSL; tests/run.sh picks one with ML-KEM, so 3.5+).
 set -e
 O=${OPENSSL:-openssl}
 mkdir -p "$1"
@@ -55,7 +56,6 @@ cert rsaint p256 rroot sha256 "$(LEAF rsaint.test)"
 cert rsa384 p256 rroot sha384 "$(LEAF rsa384.test)"
 cert rint rsa rroot sha256 "$CAEXT"
 cert rsachain p256 rint sha256 "$(LEAF rsachain.test)"
-cert dupext p256 int sha256 "$(LEAF dupext.test)"
 cert v1int p256 root sha384 ""
 cert v1 p256 v1int sha256 "$(LEAF v1.test)"
 cert namec p256 root sha384 "$CAEXT\nnameConstraints=critical,permitted;DNS:namec.test"

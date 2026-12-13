@@ -21,7 +21,8 @@
  *   3. pqpipe_write() + pqpipe_flush(), pqpipe_read(), pqpipe_close_notify().
  *
  * Not thread-safe per connection; separate connections and trust stores
- * may be used from separate threads.
+ * may be used from separate threads. One trust store may be shared by
+ * handshakes in several threads while nothing is added to it.
  *
  * C89. Compatible with Mac OS X 10.0+ and other POSIX systems.
  */
@@ -134,7 +135,8 @@ pqpipe_trust *pqpipe_trust_new(int with_embedded);
  * Add every usable certificate of a PEM file. CA certificates become
  * trust anchors; a non-CA certificate is trusted directly (as a pinned
  * leaf: same subject DN and key). Returns the number added (> 0), or -1
- * with a message in err if the file cannot be read or holds none.
+ * with a message in err (err_size bytes, NUL-terminated) if the file
+ * cannot be read or holds none.
  */
 int pqpipe_trust_add_pem_file(pqpipe_trust *trust, const char *path,
                               char *err, size_t err_size);

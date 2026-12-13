@@ -19,8 +19,7 @@ import sys
 CURVES = {
     "2a8648ce3d030107": ("BR_EC_secp256r1", "P-256"),
     "2b81040022": ("BR_EC_secp384r1", "P-384"),
-    "2b81040023": ("BR_EC_secp521r1", "P-521"),
-}
+}   # the curves src/x509.c accepts
 OID_RSA = "2a864886f70d010101"
 OID_EC = "2a8648ce3d0201"
 
@@ -82,11 +81,6 @@ def parse_cert(der):
             raise ValueError("unsupported curve " + curve)
         return subject_der, not_after, ("EC", CURVES[curve], key)
     raise ValueError("unsupported key algorithm " + oid)
-
-
-def name_of(pem_text):
-    m = re.search(r"# (.+)", pem_text)
-    return m.group(1).strip() if m else ""
 
 
 def c_array(name, data):
