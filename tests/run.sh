@@ -109,6 +109,40 @@ expect_exit 2 "cannot open CA file" -- $BIN -c /nonexistent.pem example.com
 expect_exit 2 "cannot open CA file" -- env PQPIPE_CA_FILE=/nonexistent.pem $BIN example.com
 expect_exit 2 "no usable certificates" -- $BIN -c Makefile example.com
 expect_exit 1 "cannot connect" -- $BIN -n good.test 127.0.0.1:1
+if command -v python3 >/dev/null 2>&1; then
+    if python3 -I - "$BIN" <<'EOF'
+import socket, subprocess, sys, threading, time
+ls = socket.socket()
+ls.bind(("127.0.0.1", 0))
+ls.listen(1)
+port = ls.getsockname()[1]
+def drip():
+    try:
+        cn, _ = ls.accept()
+        cn.sendall(b"\x16\x03\x03\x40\x00")
+        for _ in range(30):
+            time.sleep(0.2)
+            cn.sendall(b"\x00")
+    except OSError:
+        pass
+    finally:
+        try: cn.close()
+        except Exception: pass
+        ls.close()
+t = threading.Thread(target=drip, daemon=True)
+t.start()
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "-t", "1", "-n", "good.test", "127.0.0.1:%d" % port],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+dt = time.monotonic() - t0
+sys.exit(0 if r.returncode == 1 and dt < 3.5 else 1)
+EOF
+    then
+        ok "-t 1 enforces overall deadline against slow-dripping peer"
+    else
+        bad "-t 1 did not enforce overall deadline against slow-dripping peer"
+    fi
+fi
 
 # ------------------------------------------------------------------
 # Local servers

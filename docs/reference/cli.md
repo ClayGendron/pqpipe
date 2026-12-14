@@ -51,7 +51,7 @@ There is no `--`.
 |---|---|
 | `-v` | After the handshake, print three lines about the connection to stderr, and one line when the connection ends. See [Verbose output](#verbose-output). |
 | `-s` | Strict close: require the server's authenticated `close_notify` alert even after stdin ends and pqpipe has sent its own `close_notify`. A plain TCP close fails with exit status 1. |
-| `-t SEC` | Socket timeout in seconds (1 to 3600) applied to TCP connect and the TLS handshake, cleared once the handshake completes. |
+| `-t SEC` | Overall timeout in seconds (1 to 3600) covering TCP connect and the TLS handshake, cleared once the handshake completes. |
 | `-c CAFILE` | Read the PEM file `CAFILE` and **add** its certificates to the four embedded trust anchors. A CA certificate (basicConstraints cA true) becomes a trust anchor. A non-CA certificate is trusted directly as a pinned leaf: the server's leaf DER SHA-256 digest must match it exactly, and it must still be in its validity period and match the name. Overrides `PQPIPE_CA_FILE`. See [certificate rules](certificates.md). |
 | `-n NAME` | Server name sent in SNI and checked against the certificate. 1 to 253 printable non-whitespace ASCII bytes. Required when `host` is an IP address literal. |
 | `-V` | Print `pqpipe 0.1.0-dev` (the `PQPIPE_VERSION` of `pqpipe.h`) to stdout and exit 0. |

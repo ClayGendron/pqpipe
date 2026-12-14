@@ -51,6 +51,9 @@ static unsigned char g_buf[16384];
 static const char *g_host;
 static const char *g_port;
 static int g_nonblock;
+static int g_has_deadline;
+static long g_timeout_sec;
+static struct timeval g_deadline;
 
 static void usage(void)
 {
@@ -126,30 +129,99 @@ static int tls_die(int err)
 /* Sockets                                                             */
 /* ------------------------------------------------------------------ */
 
-static int wait_fd(int fd, int for_write)
+static void deadline_set(long sec)
+{
+    if (sec <= 0) {
+        g_has_deadline = 0;
+        return;
+    }
+    gettimeofday(&g_deadline, NULL);
+    g_deadline.tv_sec += sec;
+    g_timeout_sec = sec;
+    g_has_deadline = 1;
+}
+
+/* Remaining time until g_deadline in *rem; returns 1 if > 0, 0 if expired. */
+static int deadline_rem(struct timeval *rem)
+{
+    struct timeval now;
+
+    gettimeofday(&now, NULL);
+    if (now.tv_sec > g_deadline.tv_sec
+        || (now.tv_sec == g_deadline.tv_sec
+            && now.tv_usec >= g_deadline.tv_usec)) {
+        return 0;
+    }
+    rem->tv_sec = g_deadline.tv_sec - now.tv_sec;
+    rem->tv_usec = g_deadline.tv_usec - now.tv_usec;
+    if (rem->tv_usec < 0) {
+        rem->tv_sec--;
+        rem->tv_usec += 1000000L;
+    }
+    if (rem->tv_sec > g_timeout_sec) {
+        /* Guard against backward wall-clock steps. */
+        g_deadline.tv_sec = now.tv_sec + g_timeout_sec;
+        g_deadline.tv_usec = now.tv_usec;
+        rem->tv_sec = g_timeout_sec;
+        rem->tv_usec = 0;
+    }
+    return 1;
+}
+
+/* Wait for fd readiness. Returns 0 ready, -1 error (ETIMEDOUT on deadline). */
+static int wait_fd(int fd, int for_write, int use_deadline)
 {
     fd_set s;
+    struct timeval rem;
+    int r;
 
     if (fd < 0 || fd >= FD_SETSIZE) {
         errno = EBADF;
         return -1;
     }
-    FD_ZERO(&s);
-    FD_SET(fd, &s);
-    return select(fd + 1, for_write ? NULL : &s, for_write ? &s : NULL,
-                  NULL, NULL) < 0 && errno != EINTR ? -1 : 0;
+    for (;;) {
+        if (use_deadline && !deadline_rem(&rem)) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        FD_ZERO(&s);
+        FD_SET(fd, &s);
+        r = select(fd + 1, for_write ? NULL : &s, for_write ? &s : NULL,
+                   NULL, use_deadline ? &rem : NULL);
+        if (r > 0) {
+            return 0;
+        }
+        if (r == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
 }
 
 static int sock_rd(void *io, unsigned char *b, size_t n)
 {
+    struct timeval rem;
     ssize_t r;
 
     for (;;) {
+        if (!g_nonblock && g_has_deadline && !deadline_rem(&rem)) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
         r = read(*(int *)io, b, n);
         if (r >= 0) {
             return (int)r;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (!g_nonblock && g_has_deadline) {
+                if (wait_fd(*(int *)io, 0, 1) != 0) {
+                    return -1;
+                }
+                continue;
+            }
             return PQPIPE_WOULDBLOCK;
         }
         if (errno != EINTR) {
@@ -165,15 +237,28 @@ static int sock_rd(void *io, unsigned char *b, size_t n)
  */
 static int sock_wr(void *io, const unsigned char *b, size_t n)
 {
+    struct timeval rem;
     ssize_t r;
 
     for (;;) {
+        if (!g_nonblock && g_has_deadline && !deadline_rem(&rem)) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
         r = write(*(int *)io, b, n);
         if (r > 0) {
             return (int)r;
         }
-        if (g_nonblock && r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (wait_fd(*(int *)io, 1) != 0) {
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (g_nonblock) {
+                if (wait_fd(*(int *)io, 1, 0) != 0) {
+                    return -1;
+                }
+            } else if (g_has_deadline) {
+                if (wait_fd(*(int *)io, 1, 1) != 0) {
+                    return -1;
+                }
+            } else {
                 return -1;
             }
         } else if (r == 0 || errno != EINTR) {
@@ -192,7 +277,7 @@ static int write_all(int fd, const unsigned char *p, size_t n)
             continue;
         }
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (wait_fd(fd, 1) != 0) {
+            if (wait_fd(fd, 1, 0) != 0) {
                 return -1;
             }
             continue;
@@ -222,20 +307,51 @@ static int is_ip_literal(const char *s)
     return i > 0;
 }
 
-static void set_timeout(int fd, long sec)
+/* Connect fd to sa, enforcing g_deadline via non-blocking connect + select. */
+static int connect_fd(int fd, const struct sockaddr *sa, socklen_t salen)
 {
-    struct timeval tv;
+    struct timeval rem;
+    socklen_t slen;
+    int flags, soerr, r;
 
-    tv.tv_sec = sec;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (!g_has_deadline) {
+        return connect(fd, sa, salen);
+    }
+    if (!deadline_rem(&rem)) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    r = connect(fd, sa, salen);
+    if (r == 0) {
+        return 0;
+    }
+    if (errno != EINPROGRESS && errno != EINTR) {
+        return -1;
+    }
+    if (wait_fd(fd, 1, 1) != 0) {
+        return -1;
+    }
+    soerr = 0;
+    slen = (socklen_t)sizeof(soerr);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0) {
+        return -1;
+    }
+    if (soerr != 0) {
+        errno = soerr;
+        return -1;
+    }
+    return 0;
 }
 
 /* Connected TCP socket, or -1 (message printed). addr: printable peer. */
-static int tcp_connect(const char *host, const char *port, long timeout,
+static int tcp_connect(const char *host, const char *port,
                        char *addr, size_t addr_size)
 {
+    struct timeval rem;
     int fd, err;
 #ifdef PQPIPE_HAVE_GETADDRINFO
     struct addrinfo hints, *ai, *a;
@@ -257,13 +373,13 @@ static int tcp_connect(const char *host, const char *port, long timeout,
             fd = -1;
             break;
         }
-        if (fd >= 0 && timeout > 0) {
-            set_timeout(fd, timeout);
-        }
-        if (fd >= 0 && connect(fd, a->ai_addr, a->ai_addrlen) != 0) {
+        if (fd >= 0 && connect_fd(fd, a->ai_addr, a->ai_addrlen) != 0) {
             err = errno;
             close(fd);
             fd = -1;
+            if (g_has_deadline && !deadline_rem(&rem)) {
+                break;
+            }
         }
         if (fd >= 0 && getnameinfo(a->ai_addr, a->ai_addrlen, addr,
                                    (socklen_t)addr_size, NULL, 0,
@@ -296,13 +412,14 @@ static int tcp_connect(const char *host, const char *port, long timeout,
             fd = -1;
             break;
         }
-        if (fd >= 0 && timeout > 0) {
-            set_timeout(fd, timeout);
-        }
-        if (fd >= 0 && connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (fd >= 0
+            && connect_fd(fd, (struct sockaddr *)&sa, (socklen_t)sizeof(sa)) != 0) {
             err = errno;
             close(fd);
             fd = -1;
+            if (g_has_deadline && !deadline_rem(&rem)) {
+                break;
+            }
         }
         if (fd >= 0) {
             strncpy(addr, inet_ntoa(sa.sin_addr), addr_size - 1);
@@ -532,7 +649,8 @@ int main(int argc, char **argv)
 
     signal(SIGPIPE, SIG_IGN);
     g_host = host;
-    fd = tcp_connect(host, g_port, timeout, addr, sizeof(addr));
+    deadline_set(timeout);
+    fd = tcp_connect(host, g_port, addr, sizeof(addr));
     if (fd < 0) {
         pqpipe_trust_free(trust);
         return 1;
@@ -545,9 +663,7 @@ int main(int argc, char **argv)
         pqpipe_trust_free(trust);
         return tls_die(r);
     }
-    if (timeout > 0) {
-        set_timeout(fd, 0);                 /* handshake done: clear timeout */
-    }
+    deadline_set(0);                        /* handshake done: clear deadline */
     if (verbose) {
         in = &g_conn.info;
         fprintf(stderr, "%s: connected to %s:%s (%s), name %s\n", PROG, host,
