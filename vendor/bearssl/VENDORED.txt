@@ -11,19 +11,20 @@ path below bearssl-0.6/. Kept:
   - LICENSE.txt, README.txt
   - inc/*.h (all public headers)
   - src/inner.h, src/config.h
-  - the 38 sources pqpipe links:
+  - the 43 sources pqpipe links:
+      aead/      gcm
       codec/     ccopy dec32be dec64be enc32be enc64be
       ec/        ec_c25519_i31 ec_prime_i31 ec_secp256r1 ec_secp384r1
                  ec_secp521r1 ecdsa_atr ecdsa_i31_bits ecdsa_i31_vrfy_asn1
                  ecdsa_i31_vrfy_raw
-      hash/      sha2big sha2small
+      hash/      ghash_ctmul32 sha2big sha2small
       int/       i31_add i31_bitlen i31_decmod i31_decode i31_encode
                  i31_fmont i31_iszero i31_modpow i31_modpow2 i31_montmul
                  i31_muladd i31_ninv31 i31_rshift i31_sub i31_tmont
                  i32_div32
       mac/       hmac
       rsa/       rsa_i31_pkcs1_vrfy rsa_i31_pub rsa_pkcs1_sig_unpad
-      symcipher/ chacha20_ct poly1305_ctmul
+      symcipher/ aes_ct aes_ct_ctr aes_ct_enc chacha20_ct poly1305_ctmul
     (the members a linker pulls in from an archive of every BearSSL
     source when it links pqpipe; ec_secp521r1 comes with ec_prime_i31,
     which holds all three curves)

@@ -1,6 +1,6 @@
 # Add or update BearSSL code
 
-*For maintainers.* pqpipe uses 38 source files of BearSSL 0.6,
+*For maintainers.* pqpipe uses 43 source files of BearSSL 0.6,
 unmodified, in `vendor/bearssl/`. BearSSL has had no release since 0.6
 (2018); upstream development continues in its git repository.
 
@@ -15,8 +15,8 @@ When new code needs a BearSSL function that is not yet vendored:
 3. Build. If the linker reports undefined `br_*` symbols, copy the files
    that define them too, and repeat.
 4. Add the files to the list in `VENDORED.txt` and update the count
-   ("the 38 sources") there, in `README.md` and in
-   `docs/reference/vendored.md` and `docs/reference/build.md`.
+   ("the 43 sources") there, in `docs/reference/vendored.md` and
+   `docs/reference/build.md`.
 5. Run `make test` and `make size`.
 
 Prefer the `i31` and `ct` implementations already in use: they are

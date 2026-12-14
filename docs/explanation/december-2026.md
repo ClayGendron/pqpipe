@@ -61,9 +61,9 @@ version.
 
 | Recommendation | pqpipe |
 |---|---|
-| Hybrid key exchange per RFC 10024 | X25519MLKEM768 is the only key share pqpipe sends. |
-| Fall back to P-384, not X25519 or P-256 | The only fallback is secp384r1, and only when the server asks. pqpipe never offers X25519 or P-256 for key exchange. |
-| P-384 (or RSA 3072) roots | All four embedded roots have P-384 keys. |
+| Hybrid key exchange per RFC 10024 | `X25519MLKEM768` is the only key share pqpipe sends in its initial ClientHello. |
+| Fall back to P-384, not X25519 or P-256 | By default `secp384r1` is preferred first on fallback, with `x25519` and `secp256r1` allowed for general interoperability; pass `-P` (`PQPIPE_F_STRICT_GROUPS`) to restrict fallback strictly to `secp384r1`. |
+| P-384 (or RSA 2048/4096) roots | None of the 22 embedded roots use P-256 keys (all are P-384 or RSA-2048/4096). |
 | No P-256 CA keys in public chains (Chrome, from March 2027) | **Not enforced.** pqpipe accepts P-256 keys anywhere in the chain. |
 | ML-KEM-1024 (CNSA 2.0) | Not supported. pqpipe uses ML-KEM-768. |
 

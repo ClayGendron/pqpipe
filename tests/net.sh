@@ -40,6 +40,13 @@ if [ $st -eq 0 ] && grep -q "^HTTP/1.1 200" "$TMP/out"; then
 else
     bad "example.com: exit $st, $(tail -1 "$TMP/err")"
 fi
+get github.com -v
+st=$?
+if [ $st -eq 0 ] && grep -q "^HTTP/1.1 " "$TMP/out"; then
+    ok "github.com: $(head -1 "$TMP/out" | tr -d '\r'), $(grep -o 'TLS 1\.3, .*' "$TMP/err")"
+else
+    bad "github.com: exit $st, $(tail -1 "$TMP/err")"
+fi
 
 expect_fail() { # host pattern
     get "$1"

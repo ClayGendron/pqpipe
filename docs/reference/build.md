@@ -88,7 +88,7 @@ Test programs: `-std=gnu89 -O1 -g -w`. `tlsprobe` adds
 | Path | Contents |
 |---|---|
 | `pqpipe` | the command |
-| `libpqpipe.a` | the library: `src/tls.c`, `x509.c`, `anchors.c`, `mlkem768.c` and the 38 BearSSL sources |
+| `libpqpipe.a` | the library: `src/tls.c`, `x509.c`, `anchors.c`, `mlkem768.c` and the 43 BearSSL sources |
 | `build/bin/`, `build/lib/` | objects for the two |
 | `build/test/` | `kat`, `gen_kat`, `unit`, `libcheck`, `tlsprobe`, `fetch`, `spawn` |
 | `build/fuzz/` | `fuzz_pq`, `fuzz_pq_real`, `fuzz_x509b`, `cc` (the compiler used), logs, `artifacts/` |

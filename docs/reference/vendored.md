@@ -12,9 +12,9 @@ compares the copy with the release tarball.
 | Source | https://bearssl.org/bearssl-0.6.tar.gz | https://github.com/pq-code-package/mlkem-native/archive/refs/tags/v2.1.0.tar.gz |
 | Tarball SHA-256 | `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14` (as downloaded 2026-12-13; upstream signs rather than publishes a hash) | `ae8d178cc14c15721644898cbe36234a434568306e8d5e3000e36b538f41d598` |
 | License | MIT, Copyright (c) 2016 Thomas Pornin (`LICENSE.txt`) | Apache-2.0 OR ISC OR MIT (`LICENSE`); pqpipe uses the MIT option |
-| Files kept | 55: `LICENSE.txt`, `README.txt`, all 13 headers in `inc/`, `src/inner.h`, `src/config.h`, 38 sources | `LICENSE`, `META.yml`, `mlkem/mlkem_native.{c,h}`, `mlkem/mlkem_native_config.h`, the portable C in `mlkem/src/` (no `native/` backends, no assembly), and four test files |
+| Files kept | 60: `LICENSE.txt`, `README.txt`, all 13 headers in `inc/`, `src/inner.h`, `src/config.h`, 43 sources | `LICENSE`, `META.yml`, `mlkem/mlkem_native.{c,h}`, `mlkem/mlkem_native_config.h`, the portable C in `mlkem/src/` (no `native/` backends, no assembly), and four test files |
 | Local changes | none | none |
-| Used for | ChaCha20 (`ct`), Poly1305 (`ctmul`), SHA-256, SHA-384, HMAC, X25519 (`c25519_i31`), P-256/P-384 (`prime_i31`), ECDSA verify, RSA PKCS#1 v1.5 verify | ML-KEM-768 deterministic key generation and decapsulation |
+| Used for | ChaCha20 (`ct`), Poly1305 (`ctmul`), AES-CTR (`aes_ct`), GHASH (`ctmul32`), GCM, SHA-256, SHA-384, HMAC, X25519 (`c25519_i31`), P-256/P-384 (`prime_i31`), ECDSA verify, RSA PKCS#1 v1.5 and public exponentiation (RSA-PSS) | ML-KEM-768 deterministic key generation and decapsulation |
 | Configuration | none; headers included with `-isystem` | `src/mlkem768.h`: parameter set 768, namespace `pqpipe_mlkem768`, no randomized API, no encapsulation, internal functions `static` |
 | Checked by `make test` | indirectly, by every handshake test | `tests/kat.c` (upstream vectors through pqpipe's configuration) and upstream's `gen_KAT` (100 vectors; output SHA-256 must equal `kat-sha256` in `META.yml`: `8cff4255…c844`) |
 

@@ -556,6 +556,100 @@ int pqp_x509_ecdsa_vrfy(const unsigned char *hv, size_t hl,
     return br_ecdsa_i31_vrfy_asn1(&br_ec_prime_i31, hv, hl, pk, sig, slen) == 1;
 }
 
+/* RFC 8017 9.1.2 EMSA-PSS-VERIFY (MGF1 with same hash, sLen == hLen). */
+int pqp_x509_rsapss_vrfy(int sha384, const unsigned char *hv, size_t hl,
+                         const br_rsa_public_key *pk,
+                         const unsigned char *sig, size_t slen)
+{
+    unsigned char em[512], seed[52], mask[48], m2[8 + 48 + 48], h2[48];
+    unsigned char *emp, *h, top_mask, b0;
+    size_t emlen, modbits, embits, dblen, pslen, off, i, k;
+    unsigned long ctr;
+    unsigned msb, unused;
+    volatile unsigned diff;
+
+    if (pk == NULL || sig == NULL || hv == NULL
+        || hl != (sha384 ? 48u : 32u)
+        || pk->nlen < 256 || pk->nlen > sizeof(em) || slen != pk->nlen) {
+        return 0;
+    }
+    memcpy(em, sig, slen);
+    if (br_rsa_i31_public(em, slen, pk) != 1) {
+        return 0;
+    }
+    b0 = pk->n[0];
+    msb = 0;
+    while (b0 != 0) {
+        msb++;
+        b0 >>= 1;
+    }
+    if (msb == 0) {
+        return 0;
+    }
+    modbits = (pk->nlen - 1) * 8 + msb;
+    embits = modbits - 1;
+    emlen = (embits + 7) / 8;
+    emp = em;
+    if (emlen == slen - 1) {
+        if (em[0] != 0) {
+            return 0;
+        }
+        emp = em + 1;
+    } else if (emlen != slen) {
+        return 0;
+    }
+    if (emlen < 2 * hl + 2 || emp[emlen - 1] != 0xBC) {
+        return 0;
+    }
+    dblen = emlen - hl - 1;
+    h = emp + dblen;
+    unused = (unsigned)(8 * emlen - embits);
+    top_mask = unused > 0 ? (unsigned char)(0xFFu << (8 - unused)) : 0;
+    if ((emp[0] & top_mask) != 0) {
+        return 0;
+    }
+    memcpy(seed, h, hl);
+    off = 0;
+    ctr = 0;
+    while (off < dblen) {
+        seed[hl]     = (unsigned char)(ctr >> 24);
+        seed[hl + 1] = (unsigned char)(ctr >> 16);
+        seed[hl + 2] = (unsigned char)(ctr >> 8);
+        seed[hl + 3] = (unsigned char)ctr;
+        pqp_x509_hash(sha384, seed, hl + 4, mask);
+        k = dblen - off;
+        if (k > hl) {
+            k = hl;
+        }
+        for (i = 0; i < k; i++) {
+            emp[off + i] ^= mask[i];
+        }
+        off += k;
+        ctr++;
+    }
+    if (unused > 0) {
+        emp[0] &= (unsigned char)(0xFFu >> unused);
+    }
+    pslen = emlen - 2 * hl - 2;
+    for (i = 0; i < pslen; i++) {
+        if (emp[i] != 0) {
+            return 0;
+        }
+    }
+    if (emp[pslen] != 0x01) {
+        return 0;
+    }
+    memset(m2, 0, 8);
+    memcpy(m2 + 8, hv, hl);
+    memcpy(m2 + 8 + hl, emp + pslen + 1, hl);
+    pqp_x509_hash(sha384, m2, 8 + 2 * hl, h2);
+    diff = 0;
+    for (i = 0; i < hl; i++) {
+        diff |= (unsigned)(h[i] ^ h2[i]);
+    }
+    return diff == 0;
+}
+
 /* Signature of c under key k. Returns 1 if valid. */
 static int sig_ok(const cert_t *c, const br_x509_pkey *k)
 {

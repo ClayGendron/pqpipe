@@ -47,10 +47,11 @@ int main(int argc, char **argv)
     struct sockaddr_in a;
     char err[300], req[512], buf[4096], head[201];
     int fd, r, n, total, k;
+    unsigned hs_flags;
     struct timeval tv;
 
     if (argc < 4) {
-        fprintf(stderr, "usage: tlsprobe HOST PORT NAME [CAFILE|-] [FAULT] [VERIFY_NAME]\n");
+        fprintf(stderr, "usage: tlsprobe HOST PORT NAME [CAFILE|-] [FAULT] [VERIFY_NAME|-] [FLAGS]\n");
         return 2;
     }
     trust = pqpipe_trust_new(1);
@@ -64,7 +65,8 @@ int main(int argc, char **argv)
         return 1;
     }
     pqp_test_fault = argc > 5 ? atoi(argv[5]) : 0;
-    pqp_test_verify_name = argc > 6 ? argv[6] : NULL;
+    pqp_test_verify_name = (argc > 6 && strcmp(argv[6], "-") != 0) ? argv[6] : NULL;
+    hs_flags = argc > 7 ? (unsigned)atoi(argv[7]) : 0u;
     he = gethostbyname(argv[1]);
     if (he == NULL) {
         printf("RESOLVE\n");
@@ -82,7 +84,7 @@ int main(int argc, char **argv)
         printf("CONNECT\n");
         return 1;
     }
-    r = pqpipe_handshake(&t, argv[3], rd, wr, &fd, trust, time(NULL));
+    r = pqpipe_handshake_opts(&t, argv[3], rd, wr, &fd, trust, time(NULL), hs_flags);
     if (r != 0) {
         printf("HANDSHAKE_FAIL %d\n", r);
         return 1;
