@@ -95,14 +95,54 @@ check "usage text has no \" TLS 1.\" (the -v handshake marker)" \
 expect_exit 2 "usage:" -- $BIN -x example.com
 expect_exit 2 "usage:" -- $BIN example.com example.org
 expect_exit 2 "bad port" -- $BIN example.com:99999
+expect_exit 2 "bad port" -- $BIN example.com:4294967739
 expect_exit 2 "bad port" -- $BIN example.com:
+expect_exit 2 "bad timeout" -- $BIN -t 0 example.com
+expect_exit 2 "bad timeout" -- $BIN -t 3601 example.com
+expect_exit 2 "bad timeout" -- $BIN -t abc example.com
+expect_exit 2 "bad host name" -- $BIN "bad TLS 1.3, host"
 expect_exit 2 "IP address" -- $BIN 127.0.0.1:443
 expect_exit 2 "IP address" -- $BIN '[::1]:443'
 expect_exit 2 "bad server name" -- $BIN -n "" example.com
+expect_exit 2 "bad server name" -- $BIN -n "bad TLS 1.3, name" example.com
 expect_exit 2 "cannot open CA file" -- $BIN -c /nonexistent.pem example.com
 expect_exit 2 "cannot open CA file" -- env PQPIPE_CA_FILE=/nonexistent.pem $BIN example.com
 expect_exit 2 "no usable certificates" -- $BIN -c Makefile example.com
 expect_exit 1 "cannot connect" -- $BIN -n good.test 127.0.0.1:1
+if command -v python3 >/dev/null 2>&1; then
+    if python3 -I - "$BIN" <<'EOF'
+import socket, subprocess, sys, threading, time
+ls = socket.socket()
+ls.bind(("127.0.0.1", 0))
+ls.listen(1)
+port = ls.getsockname()[1]
+def drip():
+    try:
+        cn, _ = ls.accept()
+        cn.sendall(b"\x16\x03\x03\x40\x00")
+        for _ in range(30):
+            time.sleep(0.2)
+            cn.sendall(b"\x00")
+    except OSError:
+        pass
+    finally:
+        try: cn.close()
+        except Exception: pass
+        ls.close()
+t = threading.Thread(target=drip, daemon=True)
+t.start()
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "-t", "1", "-n", "good.test", "127.0.0.1:%d" % port],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+dt = time.monotonic() - t0
+sys.exit(0 if r.returncode == 1 and dt < 3.5 else 1)
+EOF
+    then
+        ok "-t 1 enforces overall deadline against slow-dripping peer"
+    else
+        bad "-t 1 did not enforce overall deadline against slow-dripping peer"
+    fi
+fi
 
 # ------------------------------------------------------------------
 # Local servers
@@ -234,7 +274,7 @@ else
     bad "3 MB download differs ($(wc -c < "$TMP/big.out") bytes): $(tail -1 "$TMP/err")"
 fi
 
-head -c 1000000 /dev/urandom | od -An -tx1 | tr -d ' \n' | fold -w 1000 > "$TMP/up.txt"
+(head -c 1000000 /dev/urandom | od -An -tx1 | tr -d ' \n'; printf '\n') | fold -w 1000 > "$TMP/up.txt"
 server $GOOD -rev -groups X25519MLKEM768
 $PQ 127.0.0.1:$PORT < "$TMP/up.txt" 2>"$TMP/err" > "$TMP/up.out"
 got=$?
@@ -291,7 +331,7 @@ mitm_case pass X25519MLKEM768 OK
 mitm_case pass secp384r1 OK
 mitm_case tamper-ch X25519MLKEM768 "HANDSHAKE_FAIL -4"
 mitm_case tamper-shrand X25519MLKEM768 "HANDSHAKE_FAIL -4"
-mitm_case shver X25519MLKEM768 "HANDSHAKE_FAIL -4"
+mitm_case shver X25519MLKEM768 "HANDSHAKE_FAIL -5"
 # TLS 1.2 ServerHello refused (-5), or the server itself refuses (alert 40)
 mitm_case downgrade13 X25519MLKEM768 "HANDSHAKE_FAIL -5|HANDSHAKE_FAIL -296"
 # forged HRR: transcript differs from the server's (-4); a server without

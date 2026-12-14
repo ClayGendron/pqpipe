@@ -8,15 +8,15 @@ OpenSSL 4.1.0, Python 3.10). Parts:
 | Part | What it checks |
 |---|---|
 | ML-KEM-768 | `tests/kat.c`: upstream's test vector through pqpipe's own build of mlkem-native (key generation, decapsulation, implicit rejection on 12 tampered ciphertexts). Upstream's unmodified `gen_KAT` (100 vectors): output SHA-256 must equal `kat-sha256` in `vendor/mlkem-native/META.yml`. |
-| Unit | `tests/unit.c`: trust store, anchor names, error/alert/group names, error texts free of ` TLS 1.`, state checks before the handshake, non-blocking read, close_notify, WOULDBLOCK during the handshake. |
+| Unit | `tests/unit.c`: trust store, PEM/base64 strictness, anchor names, error/alert/group names, error texts free of ` TLS 1.`, state checks before the handshake, NULL safety, key wiping, half-close writes, non-blocking read, close_notify alert level, post-handshake interleaving and control-record flood limits, sequence saturation, legacy_version check, strict ECDSA DER, WOULDBLOCK during the handshake. |
 | Library from outside | `tests/libcheck.c` built with `-std=c89 -pedantic -Werror`, `pqpipe.h` and `libpqpipe.a` only. |
 | Examples | `examples/fetch.c` and `examples/spawn.c` build with `-pedantic -Werror`. |
 | Docs | `tests/docs.sh`: usage text, constants, functions, targets and error messages are documented; relative links resolve. |
 | Anchors | `src/anchors_data.h` regenerates byte for byte from `anchors/*.pem`. |
-| Command line | exit status and message for bad arguments, ports, IP literals, server names, CA files, refused connection, `-V`, `-h`. |
+| Command line | exit status and message for bad arguments, ports (including overflow), timeouts (`-t`), control/space characters in host and `-n`, IP literals, server names, CA files, refused connection, `-V`, `-h`. |
 | Local OpenSSL server | X25519MLKEM768; secp384r1 via HelloRetryRequest; server preferring secp384r1 but offering the hybrid; refusal of P-256-only, X25519-only, TLS 1.2-only, RSA-certificate and AES-only servers; `examples/spawn.c`; wrong name; embedded roots only; `PQPIPE_CA_FILE`; half-close; interactive relay; 3 MB download; 2 MB upload; KeyUpdate both ways; fault hooks (transcript corruption before Finished and CertificateVerify, verify-name override). |
 | Record-level MITM | `tests/mitm.py`, 17 runs: pass-through (both groups), tampered ClientHello and ServerHello random, ServerHello version, TLS 1.2 downgrade, forged HelloRetryRequest (two cases), HelloRetryRequest to P-256 and X25519, truncated handshake, tampered, dropped, duplicated and cut encrypted records, tampered and truncated application data. |
-| X.509 matrix | `tests/pki_matrix.sh`, 31 cases against `tests/snisrv.py` (Python `ssl`): wildcards, missing cA, keyUsage, pathLen, EKU, critical and non-critical unknown extensions, expired and future certificates and intermediates, GeneralizedTime, missing SAN, RSA intermediates and chains, v1 intermediate, critical nameConstraints, bad signature, wrong order, missing intermediate, wrong root, direct trust. |
+| X.509 matrix | `tests/pki_matrix.sh`, 37 cases against `tests/snisrv.py` (Python `ssl`): wildcards, missing cA, keyUsage, pathLen, leaf and intermediate EKU, critical and non-critical unknown extensions, expired and future certificates and intermediates, GeneralizedTime, missing SAN, RSA intermediates and chains, 1024-bit RSA rejection, v1 intermediate, critical and non-critical nameConstraints, bad signature, wrong order, missing intermediate, wrong root, exact-DER direct trust and forged-SAN pin rejection. |
 
 The test PKI is generated at run time by `tests/mkpki.sh` into a
 temporary directory and deleted afterwards. No key or generated

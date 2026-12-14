@@ -30,6 +30,7 @@ int main(void)
     printf("libcheck: %lu anchors, %s\n",
            (unsigned long)pqpipe_trust_count(trust),
            pqpipe_strerror(PQPIPE_E_X509_UNTRUSTED));
+    pqpipe_zero(&conn);
     pqpipe_trust_free(trust);
     return bad;
 }

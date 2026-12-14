@@ -24,21 +24,37 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static const char *find_tls_line(const char *buf)
+{
+    const char *p, *nl;
+
+    p = buf;
+    while (*p != '\0') {
+        nl = strchr(p, '\n');
+        if (nl == NULL) {
+            return NULL;
+        }
+        if (strncmp(p, "pqpipe: TLS 1.3, ", 17) == 0) {
+            return p + 8;
+        }
+        p = nl + 1;
+    }
+    return NULL;
+}
+
 /*
- * Read pqpipe's stderr into buf until a complete line contains "TLS 1.3"
- * (returns 1) or stderr ends (returns 0: pqpipe failed).
+ * Read pqpipe's stderr into buf until a complete line starts with
+ * "pqpipe: TLS 1.3, " (returns 1) or stderr ends (returns 0: failed).
  */
 static int wait_handshake(int fd, char *buf, size_t size)
 {
     size_t len;
     ssize_t n;
-    char *nl;
 
     len = 0;
     buf[0] = '\0';
     for (;;) {
-        nl = strstr(buf, " TLS 1.3, ");
-        if (nl != NULL && strchr(nl, '\n') != NULL) {
+        if (find_tls_line(buf) != NULL) {
             return 1;
         }
         if (len + 1 >= size) {
@@ -54,6 +70,20 @@ static int wait_handshake(int fd, char *buf, size_t size)
         len += (size_t)n;
         buf[len] = '\0';
     }
+}
+
+static int valid_host(const char *s, size_t len)
+{
+    size_t i;
+    unsigned char ch;
+
+    for (i = 0; i < len; i++) {
+        ch = (unsigned char)s[i];
+        if (ch <= 0x20 || ch >= 0x7F) {
+            return 0;
+        }
+    }
+    return len > 0;
 }
 
 /* The last line of s (its trailing newline removed). */
@@ -75,16 +105,35 @@ int main(int argc, char **argv)
     int in[2], out[2], err[2];
     char **args;
     char host[256], req[512], buf[4096], log[2048];
-    const char *line;
+    const char *line, *hstart, *hend;
     pid_t pid;
     ssize_t n;
     size_t len;
-    int i, status;
+    int i, status, rn;
 
     if (argc < 3) {
         fprintf(stderr, "usage: spawn PQPIPE HOST[:PORT] [PQPIPE-OPTION...]\n");
         return 2;
     }
+    /* The Host header: HOST without :PORT (supports [v6]:port). */
+    hstart = argv[2];
+    if (hstart[0] == '[') {
+        hend = strchr(hstart, ']');
+        if (hend == NULL) {
+            fprintf(stderr, "spawn: bad host\n");
+            return 2;
+        }
+        len = (size_t)(hend - hstart + 1);
+    } else {
+        len = strcspn(hstart, ":");
+    }
+    if (len >= sizeof(host) || !valid_host(hstart, len)) {
+        fprintf(stderr, "spawn: bad host\n");
+        return 2;
+    }
+    memcpy(host, hstart, len);
+    host[len] = '\0';
+
     /* argv for pqpipe: PQPIPE -v [options] HOST[:PORT] */
     args = (char **)malloc((size_t)(argc + 1) * sizeof(char *));
     if (args == NULL) {
@@ -129,18 +178,14 @@ int main(int argc, char **argv)
                 WIFEXITED(status) ? WEXITSTATUS(status) : -1, last_line(log));
         return 1;
     }
-    line = strstr(log, "TLS 1.3");
+    line = find_tls_line(log);
     fprintf(stderr, "spawn: handshake done: %.*s\n", (int)strcspn(line, "\n"), line);
 
-    /* The Host header: HOST without :PORT. */
-    len = strcspn(argv[2], ":");
-    if (len >= sizeof(host)) {
-        len = sizeof(host) - 1;
-    }
-    memcpy(host, argv[2], len);
-    host[len] = '\0';
-    sprintf(req, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host);
-    if (write(in[1], req, strlen(req)) != (ssize_t)strlen(req)) {
+    rn = snprintf(req, sizeof(req),
+                  "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                  host);
+    if (rn < 0 || (size_t)rn >= sizeof(req)
+        || write(in[1], req, (size_t)rn) != (ssize_t)rn) {
         perror("write to pqpipe");
     }
     close(in[1]);                       /* end of input: pqpipe sends close_notify */

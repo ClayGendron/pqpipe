@@ -29,14 +29,16 @@ that verifies wins.
   GeneralizedTime (`YYYYMMDDHHMMSSZ`), `Z` form with seconds only, valid
   calendar dates (leap years included).
 - Public key: id-ecPublicKey on P-256 (65-byte uncompressed point) or
-  P-384 (97 bytes), or rsaEncryption (positive modulus and exponent; no
-  minimum size; BearSSL verifies up to 4096 bits).
+  P-384 (97 bytes), or rsaEncryption (2048 to 4096-bit odd modulus; odd
+  public exponent `3 <= e < 2^32`).
 - Extensions: an empty extensions list is refused. Of the id-ce
   extensions, four are read: keyUsage (2.5.29.15), subjectAltName
   (2.5.29.17), basicConstraints (2.5.29.19), extKeyUsage (2.5.29.37).
-  A duplicate of one of these four is refused. Any other extension
-  marked critical is refused (this includes nameConstraints and
-  certificatePolicies). Other non-critical extensions are ignored.
+  A duplicate of one of these four is refused. nameConstraints
+  (2.5.29.30) is always refused (even if non-critical) so constrained
+  CAs fail closed. Any other extension marked critical is refused (this
+  includes certificatePolicies). Other non-critical extensions are
+  ignored.
 - basicConstraints pathLenConstraint: 0 to 127.
 
 Any parsing failure is `PQPIPE_E_X509_BAD`.
@@ -44,7 +46,8 @@ Any parsing failure is `PQPIPE_E_X509_BAD`.
 Certificates loaded into the trust store (`-c`, `PQPIPE_CA_FILE`,
 `pqpipe_trust_add_*`) are parsed the same way, except that their own
 signature algorithm may be anything, since that signature is never
-checked. Only the subject DN, the public key and the cA flag are kept.
+checked. CA certificates keep their subject DN and public key; non-CA
+certificates keep their subject DN and exact DER SHA-256 digest.
 
 ## Leaf checks
 
@@ -53,13 +56,14 @@ In this order:
 1. The leaf parses (else `X509_BAD`).
 2. Now is within notBefore..notAfter, both inclusive (else
    `X509_EXPIRED`).
-3. The server name matches a dNSName in subjectAltName (else
-   `X509_NAME`):
+3. The server name matches a dNSName in subjectAltName, and the whole
+   subjectAltName sequence parses as valid DER (else `X509_NAME`):
    - ASCII case-insensitive, exact length;
    - a pattern starting with `*.` matches exactly one leftmost label:
      `*.example.com` matches `a.example.com`, not `example.com` or
      `a.b.example.com`;
-   - a wildcard pattern must have a dot after `*.` (no `*.com`);
+   - a wildcard pattern must have an internal dot after `*.` (no
+     `*.com`, `*.com.`, or `*..com`);
    - `*` anywhere else is an ordinary character;
    - no subjectAltName, or one that does not parse, never matches;
    - the subject common name is never used; iPAddress entries are
@@ -71,9 +75,9 @@ In this order:
 
 ## Direct trust (pinned leaf)
 
-If a trust store entry is a non-CA certificate whose subject DN (byte
-for byte) and public key equal the leaf's, the chain is accepted here.
-The leaf's signature is not checked. Steps 2 to 4 above still apply.
+If a trust store entry is a non-CA certificate whose exact DER SHA-256
+digest equals the leaf's, the chain is accepted here. Steps 2 to 4 above
+still apply.
 
 ## Path building
 
@@ -88,25 +92,23 @@ Starting with the leaf, for each certificate `cur` (at most 8 steps):
    `X509_UNTRUSTED`). The chain is never reordered, and missing
    intermediates are never fetched.
 4. `up` must be v3 with basicConstraints cA true, keyCertSign set if
-   keyUsage is present, and pathLenConstraint (if any) at least the
-   number of intermediates below it (else `X509_BAD`).
+   keyUsage is present, serverAuth or anyExtendedKeyUsage if extKeyUsage
+   is present, and pathLenConstraint (if any) at least the number of
+   intermediates below it (else `X509_BAD`).
 5. Now must be within `up`'s validity (else `X509_EXPIRED`).
 6. `up`'s key must verify `cur`'s signature (else `X509_UNTRUSTED`).
 7. `cur` = `up`; repeat.
 
 Signatures are verified with BearSSL's i31 code: ECDSA on P-256 and
-P-384 (an RSA key never verifies an ECDSA signature and the reverse),
-RSA PKCS#1 v1.5 with the SHA-256 or SHA-384 DigestInfo.
+P-384 (strict DER `(r, s)` with `r != 0, s != 0`; an RSA key never
+verifies an ECDSA signature and the reverse), RSA PKCS#1 v1.5 with the
+SHA-256 or SHA-384 DigestInfo.
 
 ## Not checked
 
 - Trust anchors' own validity dates, key usage and constraints.
 - Revocation (OCSP, CRL) and Certificate Transparency.
-- Non-critical nameConstraints (a CA constrained that way is not
-  restricted). Critical nameConstraints are refused, so constrained CAs
-  fail closed.
 - Policy constraints and certificate policies.
-- Minimum RSA key size.
 - The key size or curve of CA keys beyond the list above: P-256 CA keys
   are accepted. (Chrome plans to distrust P-256 CA keys in Web PKI
   chains from 15 March 2027; see

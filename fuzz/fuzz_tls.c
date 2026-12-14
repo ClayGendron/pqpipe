@@ -15,6 +15,7 @@
 
 static const unsigned char *g_d;
 static size_t g_n, g_off, g_chunk;
+static int g_nb, g_want_flip;
 static time_t g_now;
 static pqpipe_trust *g_trust;
 
@@ -22,6 +23,10 @@ static int rd(void *c, unsigned char *b, size_t n)
 {
     size_t k;
     (void)c;
+    if (g_nb) {
+        g_want_flip ^= 1;
+        if (g_want_flip) return PQPIPE_WOULDBLOCK;
+    }
     if (g_off >= g_n) return 0;
     k = g_n - g_off;
     if (k > n) k = n;
@@ -60,14 +65,19 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size)
     g_d = data + 1;
     g_n = size - 1;
     g_off = 0;
-    memset(&t, 0, sizeof t);
+    g_nb = 0;
+    g_want_flip = 0;
     n = pqpipe_handshake(&t, (data[0] & 0x40) ? "good.test" : "api.anthropic.com",
                          rd, wr, NULL, g_trust, g_now);
     if (getenv("FUZZ_VERBOSE")) fprintf(stderr, "handshake %d\n", n);
     if (n == 0) {
+        g_nb = (data[0] & 0x10) != 0;
         pqpipe_write(&t, "GET / HTTP/1.1\r\n\r\n", 18);
         pqpipe_flush(&t);
-        while ((n = pqpipe_read(&t, buf, (data[0] & 0x20) ? 7 : sizeof buf)) > 0) {
+        for (;;) {
+            n = pqpipe_read(&t, buf, (data[0] & 0x20) ? 7 : sizeof buf);
+            if (n == PQPIPE_E_WANT) continue;
+            if (n <= 0) break;
             if (getenv("FUZZ_VERBOSE")) fprintf(stderr, "  read %d [%.*s]\n", n, n, buf);
             pqpipe_idle(&t);
             pqpipe_pending(&t);
@@ -76,5 +86,6 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size)
         pqpipe_close_notify(&t);
         pqpipe_write(&t, "x", 1);
     }
+    pqpipe_zero(&t);
     return 0;
 }

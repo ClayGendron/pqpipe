@@ -52,7 +52,7 @@ Use your protocol's own framing to detect truncation, as browsers do:
   empty chunk of chunked encoding.
 - Your own protocol: send a length or an end marker.
 
-If you need an authenticated end, check for the first `-v` line above,
-or with the library, wait for `pqpipe_read` to return 0 (which happens
-only on a real `close_notify`; a bare TCP close returns
-`PQPIPE_E_EOF`).
+If you need an authenticated end, pass `-s` (so a bare TCP close always
+fails with exit status 1), check for the first `-v` line above, or with
+the library, wait for `pqpipe_read` to return 0 (which happens only on
+a real `close_notify`; a bare TCP close returns `PQPIPE_E_EOF`).

@@ -4,11 +4,14 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Tools
         run: |
@@ -22,8 +25,10 @@ jobs:
       - name: Build
         run: make
 
-      - name: Strict C89 warnings
-        run: make warn
+      - name: Strict C89 warnings (default and IPV6=1)
+        run: |
+          make warn
+          make warn IPV6=1
 
       - name: Offline tests
         run: make test REQUIRE_ALL=1
@@ -45,6 +50,34 @@ jobs:
         run: |
           brew install gcc
           sh fuzz/cc.sh
+
+      - name: Fuzz (1 s smoke run, then 20 s per target)
+        timeout-minutes: 15
+        run: make fuzz-run FUZZ_TIME=20
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build (default hardened)
+        run: make
+
+      - name: Strict C89 warnings (default and IPV6=1)
+        run: |
+          make warn
+          make warn IPV6=1
+
+      - name: Offline tests
+        run: make test
+
+      - name: Size (default and TINY=1)
+        run: |
+          make size
+          make clean
+          make size TINY=1
+          make clean
+          make IPV6=1
 
       - name: Fuzz (1 s smoke run, then 20 s per target)
         timeout-minutes: 15

@@ -18,14 +18,21 @@
 #include "internal.h"
 #include "mlkem768.h"
 
+#include <errno.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #define CT_CCS   20
 #define CT_ALERT 21
 #define CT_HS    22
 #define CT_APP   23
+
+#define MAX_HANDSHAKE_CCS 2u            /* dummy middlebox CCS bound */
+#define MAX_CTRL_RECS     32u           /* max consecutive non-data records */
 
 /* X25519 implementation (BearSSL): i31 (default), m15 or m31 */
 #ifndef PQPIPE_X25519
@@ -75,6 +82,23 @@ typedef struct {
     const unsigned char *p, *e;
 } cur_t;
 
+void pqp_zero(void *p, size_t n)
+{
+    volatile unsigned char *v;
+
+    v = (volatile unsigned char *)p;
+    while (n-- > 0) {
+        *v++ = 0;
+    }
+}
+
+void pqpipe_zero(pqpipe_conn *c)
+{
+    if (c != NULL) {
+        pqp_zero(c, sizeof(*c));
+    }
+}
+
 /* Big-endian integer of nb (1..3) bytes; -1 if truncated. */
 static long get(cur_t *c, int nb)
 {
@@ -107,7 +131,7 @@ static const unsigned char *take(cur_t *c, long n)
 
 static int ct_eq(const unsigned char *a, const unsigned char *b, size_t n)
 {
-    unsigned d;
+    volatile unsigned d;
 
     d = 0;
     while (n-- > 0) {
@@ -126,23 +150,56 @@ static void hmac256(unsigned char *out, const unsigned char *key, size_t klen,
     br_hmac_init(&hc, &kc, 0);
     br_hmac_update(&hc, data, dlen);
     br_hmac_out(&hc, out);
+    pqp_zero(&kc, sizeof(kc));
+    pqp_zero(&hc, sizeof(hc));
 }
 
 static int get_random(unsigned char *buf, size_t len)
 {
-    int fd;
+    int fd, flags;
     ssize_t n;
 
     if (FUZZING) {
         memset(buf, 0x42, len);
         return 0;
     }
-    fd = open("/dev/urandom", O_RDONLY);
+#if defined(__linux__) && defined(SYS_getrandom)
+    while (len > 0) {
+        n = (ssize_t)syscall(SYS_getrandom, buf, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == ENOSYS) {
+                break;              /* fall back to /dev/urandom */
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        buf += n;
+        len -= (size_t)n;
+    }
+    if (len == 0) {
+        return 0;
+    }
+#endif
+    flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    do {
+        fd = open("/dev/urandom", flags);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return -1;
     }
     while (len > 0) {
         n = read(fd, buf, len);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         if (n <= 0) {
             close(fd);
             return -1;
@@ -164,6 +221,11 @@ static void seq_nonce(unsigned char *nonce, const unsigned char *iv,
         nonce[4 + i] ^= (unsigned char)(seq[0] >> (24 - 8 * i));
         nonce[8 + i] ^= (unsigned char)(seq[1] >> (24 - 8 * i));
     }
+}
+
+static int seq_full(const unsigned long *seq)
+{
+    return seq[0] == 0xFFFFFFFFUL && seq[1] == 0xFFFFFFFFUL;
 }
 
 static void seq_inc(unsigned long *seq)
@@ -191,7 +253,7 @@ static int write_all(pqpipe_conn *t, const unsigned char *p, size_t n)
 
     while (n > 0) {
         r = t->wr(t->io, p, n);
-        if (r <= 0) {
+        if (r <= 0 || (size_t)r > n) {
             return PQPIPE_E_IO;
         }
         p += r;
@@ -211,6 +273,9 @@ static int seal(pqpipe_conn *t, int type)
     n = t->out_len;
     t->out_len = 0;
     if (t->wenc) {
+        if (seq_full(t->wseq)) {
+            return PQPIPE_E_PROTO;  /* RFC 8446 5.3: sequence must not wrap */
+        }
         p[n++] = (unsigned char)type;   /* TLSInnerPlaintext, no padding */
         type = CT_APP;
         t->out[0] = CT_APP;
@@ -222,6 +287,7 @@ static int seal(pqpipe_conn *t, int type)
             br_poly1305_ctmul_run(t->wkey, nonce, p, n, t->out, 5, p + n,
                                   br_chacha20_ct_run, 1);
         }
+        pqp_zero(nonce, sizeof(nonce));
         seq_inc(t->wseq);
         n += 16;
     }
@@ -238,7 +304,7 @@ static int seal(pqpipe_conn *t, int type)
  */
 static int rec_next(pqpipe_conn *t, unsigned char **b, size_t *n)
 {
-    size_t rl;
+    size_t rl, avail;
     int r, type;
     unsigned char *p;
     unsigned char nonce[12], tag[16];
@@ -258,12 +324,16 @@ static int rec_next(pqpipe_conn *t, unsigned char **b, size_t *n)
                 break;
             }
         }
-        r = t->rd(t->io, t->in + t->in_len, sizeof(t->in) - t->in_len);
+        avail = sizeof(t->in) - t->in_len;
+        r = t->rd(t->io, t->in + t->in_len, avail);
         if (r == PQPIPE_WOULDBLOCK && t->state == 1) {
             return PQPIPE_E_WANT;   /* in[] keeps what has arrived */
         }
         if (r <= 0) {
             return r == 0 ? PQPIPE_E_EOF : PQPIPE_E_IO;
+        }
+        if ((size_t)r > avail) {
+            return PQPIPE_E_IO;
         }
         t->in_len += (size_t)r;
     }
@@ -271,7 +341,7 @@ static int rec_next(pqpipe_conn *t, unsigned char **b, size_t *n)
     type = t->in[0];
     p = t->in + 5;
     if (t->renc && type != CT_CCS) {
-        if (type != CT_APP || rl < 17) {
+        if (type != CT_APP || rl < 17 || seq_full(t->rseq)) {
             return PQPIPE_E_PROTO;
         }
         rl -= 16;
@@ -279,9 +349,14 @@ static int rec_next(pqpipe_conn *t, unsigned char **b, size_t *n)
         if (!FUZZING) {
             br_poly1305_ctmul_run(t->rkey, nonce, p, rl, t->in, 5, tag,
                                   br_chacha20_ct_run, 0);
-            if (!ct_eq(tag, p + rl, 16)) {
+            r = ct_eq(tag, p + rl, 16);
+            pqp_zero(nonce, sizeof(nonce));
+            pqp_zero(tag, sizeof(tag));
+            if (!r) {
                 return PQPIPE_E_MAC;
             }
+        } else {
+            pqp_zero(nonce, sizeof(nonce));
         }
         seq_inc(t->rseq);
         while (rl > 0 && p[rl - 1] == 0) {
@@ -291,6 +366,9 @@ static int rec_next(pqpipe_conn *t, unsigned char **b, size_t *n)
             return PQPIPE_E_PROTO;
         }
         type = p[--rl];
+        if (type == CT_CCS) {
+            return PQPIPE_E_PROTO;  /* RFC 8446 5: no protected CCS */
+        }
     }
     if (rl > 16384) {
         return PQPIPE_E_PROTO;
@@ -302,7 +380,10 @@ static int rec_next(pqpipe_conn *t, unsigned char **b, size_t *n)
 
 static int alert_err(const unsigned char *b, size_t n)
 {
-    return n == 2 ? PQPIPE_E_ALERT - b[1] : PQPIPE_E_PROTO;
+    if (n != 2 || (b[0] != 1 && b[0] != 2)) {
+        return PQPIPE_E_PROTO;
+    }
+    return PQPIPE_E_ALERT - b[1];
 }
 
 /* Append handshake bytes to hs[]. */
@@ -330,10 +411,10 @@ static size_t hs_ready(const pqpipe_conn *t)
 
 /*
  * Next handshake message (whole, header included) at hs[0]; returns its
- * type with the total length in *n. ccs: a dummy ChangeCipherSpec may
- * be dropped (middlebox compatibility mode).
+ * type with the total length in *n. ccs_left: remaining dummy unencrypted
+ * ChangeCipherSpec records permitted (middlebox compatibility mode).
  */
-static int hs_next(pqpipe_conn *t, size_t *n, int ccs)
+static int hs_next(pqpipe_conn *t, size_t *n, unsigned *ccs_left)
 {
     unsigned char *b;
     size_t bn;
@@ -353,7 +434,9 @@ static int hs_next(pqpipe_conn *t, size_t *n, int ccs)
             if (r != 0) {
                 return r;
             }
-        } else if (!(type == CT_CCS && ccs && bn == 1 && b[0] == 1)) {
+        } else if (type == CT_CCS && *ccs_left > 0 && bn == 1 && b[0] == 1) {
+            (*ccs_left)--;
+        } else {
             return type < 0 ? type : type == CT_ALERT ? alert_err(b, bn)
                                                       : PQPIPE_E_PROTO;
         }
@@ -364,6 +447,16 @@ static void hs_drop(pqpipe_conn *t, size_t n)
 {
     t->hs_len -= n;
     memmove(t->hs, t->hs + n, t->hs_len);
+}
+
+static void wipe_conn_keys(pqpipe_conn *t)
+{
+    pqp_zero(t->rkey, sizeof(t->rkey));
+    pqp_zero(t->riv, sizeof(t->riv));
+    pqp_zero(t->wkey, sizeof(t->wkey));
+    pqp_zero(t->wiv, sizeof(t->wiv));
+    pqp_zero(t->rsec, sizeof(t->rsec));
+    pqp_zero(t->wsec, sizeof(t->wsec));
 }
 
 static int fail(pqpipe_conn *t, int err)
@@ -379,25 +472,25 @@ static int fail(pqpipe_conn *t, int err)
      * Best-effort fatal alert (none for I/O failures or peer alerts, and
      * nothing after our close_notify).
      */
-    if (err == PQPIPE_E_IO || err == PQPIPE_E_EOF || err <= PQPIPE_E_ALERT
-        || t->wclosed) {
-        return err;
+    if (err != PQPIPE_E_IO && err != PQPIPE_E_EOF && err > PQPIPE_E_ALERT
+        && !t->wclosed && t->wr != NULL) {
+        switch (err) {
+        case PQPIPE_E_MAC:                 d = 20; break; /* bad_record_mac */
+        case PQPIPE_E_PROTO:               d = 10; break; /* unexpected_message */
+        case PQPIPE_E_SIG:
+        case PQPIPE_E_FINISHED:            d = 51; break; /* decrypt_error */
+        case PQPIPE_E_X509 + X509_E_UNTRUSTED: d = 48; break; /* unknown_ca */
+        case PQPIPE_E_X509 + X509_E_EXPIRED:   d = 45; break; /* certificate_expired */
+        case PQPIPE_E_X509 + X509_E_NAME:
+        case PQPIPE_E_X509 + X509_E_BAD:   d = 42; break; /* bad_certificate */
+        default:                           d = 40; break; /* handshake_failure */
+        }
+        t->out[5] = 2;
+        t->out[6] = d;
+        t->out_len = 2;
+        seal(t, CT_ALERT);
     }
-    switch (err) {
-    case PQPIPE_E_MAC:                 d = 20; break;   /* bad_record_mac */
-    case PQPIPE_E_PROTO:               d = 10; break;   /* unexpected_message */
-    case PQPIPE_E_SIG:
-    case PQPIPE_E_FINISHED:            d = 51; break;   /* decrypt_error */
-    case PQPIPE_E_X509 + X509_E_UNTRUSTED: d = 48; break; /* unknown_ca */
-    case PQPIPE_E_X509 + X509_E_EXPIRED:   d = 45; break; /* certificate_expired */
-    case PQPIPE_E_X509 + X509_E_NAME:
-    case PQPIPE_E_X509 + X509_E_BAD:   d = 42; break;   /* bad_certificate */
-    default:                        d = 40; break;   /* handshake_failure */
-    }
-    t->out[5] = 2;
-    t->out[6] = d;
-    t->out_len = 2;
-    seal(t, CT_ALERT);
+    wipe_conn_keys(t);
     return err;
 }
 
@@ -424,6 +517,8 @@ static void expand(unsigned char *out, size_t outlen, const unsigned char *secre
     info[10 + ll + ctxlen] = 1;
     hmac256(t1, secret, 32, info, 11 + ll + ctxlen);
     memcpy(out, t1, outlen);
+    pqp_zero(t1, sizeof(t1));
+    pqp_zero(info, sizeof(info));
 }
 
 /* Install traffic keys from secret for reading (w = 0) or writing (w = 1). */
@@ -462,7 +557,8 @@ static const unsigned char HRR_RANDOM[32] = {
 
 /* Certificate message body after the request context -> verified chain. */
 static int do_certs(pqpipe_conn *t, cur_t *c, const char *host, time_t now,
-                    const br_x509_trust_anchor *tas, size_t ntas,
+                    const br_x509_trust_anchor *tas,
+                    const pqp_sha256 *pin_hashes, size_t ntas,
                     br_x509_pkey *leaf, unsigned char *kbuf)
 {
     const unsigned char *certs[X509_MAX_CHAIN];
@@ -480,7 +576,8 @@ static int do_certs(pqpipe_conn *t, cur_t *c, const char *host, time_t now,
     while (c->p < c->e) {
         l = get(c, 3);
         v = take(c, l);
-        if (v == NULL || l == 0 || take(c, get(c, 2)) == NULL) {
+        /* No cert extensions were offered in ClientHello (RFC 8446 4.4.2). */
+        if (v == NULL || l == 0 || get(c, 2) != 0) {
             return PQPIPE_E_PROTO;
         }
         sent++;
@@ -500,8 +597,8 @@ static int do_certs(pqpipe_conn *t, cur_t *c, const char *host, time_t now,
 #endif
     path = 0;
     anchor = 0;
-    r = pqp_x509_verify_chain(certs, lens, nc, host, now, tas, ntas, leaf,
-                              &path, &anchor);
+    r = pqp_x509_verify_chain(certs, lens, nc, host, now, tas, pin_hashes,
+                              ntas, leaf, &path, &anchor);
     if (r != X509_OK && FUZZING) {
         memset(leaf, 0, sizeof(*leaf));
         leaf->key_type = BR_KEYTYPE_EC;
@@ -548,8 +645,7 @@ static int check_sig(unsigned scheme, const br_x509_pkey *k,
         return PQPIPE_E_ALGO;          /* TLS 1.3 ties the curve to the hash */
     }
     hl = pqp_x509_hash(h384, data, dlen, hv);
-    return br_ecdsa_i31_vrfy_asn1(&br_ec_prime_i31, hv, hl, &k->key.ec,
-                                  sig, slen) == 1 ? 0 : PQPIPE_E_SIG;
+    return pqp_x509_ecdsa_vrfy(hv, hl, &k->key.ec, sig, slen) ? 0 : PQPIPE_E_SIG;
 }
 
 /* ------------------------------------------------------------------ */
@@ -638,12 +734,23 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     cur_t c;
     size_t n, sslen, plen, clen;
     long l;
-    int r, type, ver, hrr, sel;
-    unsigned group;
+    int r, ret, type, ver, hrr, sel;
+    unsigned group, ext_seen, ccs_zero, ccs_left;
     const br_x509_trust_anchor *tas;
+    const pqp_sha256 *pin_hashes;
     size_t ntas;
 
+    if (t == NULL) {
+        return PQPIPE_E_IO;
+    }
+    pqp_zero(t, sizeof(*t));
+    if (host == NULL || rd == NULL || wr == NULL) {
+        t->state = 3;
+        t->err = PQPIPE_E_IO;
+        return PQPIPE_E_IO;
+    }
     tas = trust != NULL ? trust->ta : NULL;
+    pin_hashes = trust != NULL ? trust->pin_sha256 : NULL;
     ntas = trust != NULL ? trust->count : 0;
     t->rd = rd;
     t->wr = wr;
@@ -652,15 +759,31 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     if (n == 0 || n > 253) {
         return fail(t, PQPIPE_E_PROTO);
     }
+
+    memset(rnd, 0, sizeof(rnd));
+    memset(dk, 0, sizeof(dk));
+    memset(share, 0, sizeof(share));
+    memset(ss, 0, sizeof(ss));
+    memset(hs_sec, 0, sizeof(hs_sec));
+    memset(c_hs, 0, sizeof(c_hs));
+    memset(s_hs, 0, sizeof(s_hs));
+    memset(ms, 0, sizeof(ms));
+    memset(h, 0, sizeof(h));
+    memset(k, 0, sizeof(k));
+    memset(&th, 0, sizeof(th));
+    ret = 0;
+
     if (get_random(rnd, sizeof(rnd)) != 0) {
-        return fail(t, PQPIPE_E_RANDOM);
+        ret = fail(t, PQPIPE_E_RANDOM);
+        goto out;
     }
 
     /* X25519MLKEM768 share: ML-KEM-768 ek || X25519 public key */
     r = pqpipe_mlkem768_keypair_derand(share, dk, rnd + R_MLKEM);
     if (r != 0 || PQPIPE_X25519.mulgen(share + MLKEM768_PK, rnd + R_X25519, 32,
                                         BR_EC_curve25519) != 32) {
-        return fail(t, PQPIPE_E_ALGO);
+        ret = fail(t, PQPIPE_E_ALGO);
+        goto out;
     }
     br_sha256_init(&th);
     n = build_ch(t, rnd, host, PQPIPE_GROUP_X25519MLKEM768, share, HYB_CSHARE,
@@ -668,34 +791,45 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     br_sha256_update(&th, t->out + 5, n);
     r = seal(t, CT_HS);
     if (r != 0) {
-        return fail(t, r);
+        ret = fail(t, r);
+        goto out;
     }
 
     /* ServerHello, or one HelloRetryRequest (only to secp384r1) */
     hrr = 0;
+    ccs_zero = 0;
+    ccs_left = MAX_HANDSHAKE_CCS;
     for (;;) {
-        type = hs_next(t, &n, hrr);
+        type = hs_next(t, &n, hrr ? &ccs_left : &ccs_zero);
         if (type != 2) {
-            return fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+            ret = fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+            goto out;
         }
         c.p = t->hs + 4;
         c.e = t->hs + n;
-        get(&c, 2);
+        if (get(&c, 2) != 0x0303) {
+            ret = fail(t, PQPIPE_E_ALGO);       /* RFC 8446 4.1.3: must be 0x0303 */
+            goto out;
+        }
         v = take(&c, 32);
         if (v == NULL) {
-            return fail(t, PQPIPE_E_PROTO);
+            ret = fail(t, PQPIPE_E_PROTO);
+            goto out;
         }
         sel = memcmp(v, HRR_RANDOM, 32) == 0;
         l = get(&c, 1);
         v = take(&c, l);
         if (v == NULL || l != 32 || memcmp(v, rnd + R_SID, 32) != 0
             || get(&c, 2) != 0x1303 || get(&c, 1) != 0) {
-            return fail(t, PQPIPE_E_ALGO);     /* includes any TLS 1.2 reply */
+            ret = fail(t, PQPIPE_E_ALGO);       /* includes any TLS 1.2 reply */
+            goto out;
         }
         if (get(&c, 2) != c.e - c.p) {
-            return fail(t, PQPIPE_E_PROTO);
+            ret = fail(t, PQPIPE_E_PROTO);
+            goto out;
         }
         ver = 0;
+        ext_seen = 0;
         group = 0;
         peer = NULL;
         cookie = NULL;
@@ -706,32 +840,43 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
             l = get(&c, 2);
             v = take(&c, l);
             if (v == NULL) {
-                return fail(t, PQPIPE_E_PROTO);
+                ret = fail(t, PQPIPE_E_PROTO);
+                goto out;
             }
-            if (type == 43 && l == 2 && v[0] == 3 && v[1] == 4) {
+            if (type == 43 && l == 2 && v[0] == 3 && v[1] == 4
+                && !(ext_seen & 1u)) {
+                ext_seen |= 1u;
                 ver = 1;
-            } else if (type == 51 && sel && l == 2) {
+            } else if (type == 51 && sel && l == 2 && !(ext_seen & 2u)) {
+                ext_seen |= 2u;
                 group = ((unsigned)v[0] << 8) | v[1];
-            } else if (type == 51 && !sel && l >= 4
+            } else if (type == 51 && !sel && l >= 4 && !(ext_seen & 2u)
                        && (((long)v[2] << 8) | v[3]) == l - 4) {
+                ext_seen |= 2u;
                 group = ((unsigned)v[0] << 8) | v[1];
                 peer = v + 4;
                 plen = (size_t)l - 4;
-            } else if (type == 44 && sel && l >= 3 && l <= 4096) {
+            } else if (type == 44 && sel && l >= 3 && l <= 4096
+                       && !(ext_seen & 4u)
+                       && (((long)v[0] << 8) | v[1]) == l - 2) {
+                ext_seen |= 4u;
                 cookie = v;
                 clen = (size_t)l;
             } else {
-                return fail(t, PQPIPE_E_PROTO);    /* not offered */
+                ret = fail(t, PQPIPE_E_PROTO);  /* not offered or duplicate */
+                goto out;
             }
         }
         if (!ver) {
-            return fail(t, PQPIPE_E_ALGO);
+            ret = fail(t, PQPIPE_E_ALGO);
+            goto out;
         }
         if (!sel) {
             break;
         }
         if (hrr || group != PQPIPE_GROUP_SECP384R1) {
-            return fail(t, hrr ? PQPIPE_E_PROTO : PQPIPE_E_ALGO);
+            ret = fail(t, hrr ? PQPIPE_E_PROTO : PQPIPE_E_ALGO);
+            goto out;
         }
         hrr = 1;
         br_sha256_out(&th, h);              /* message_hash(ClientHello1) */
@@ -747,7 +892,8 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         rnd[R_P384 + 47] |= 0x01;
         if (br_ec_prime_i31.mulgen(share, rnd + R_P384, 48, BR_EC_secp384r1)
             != P384_SHARE) {
-            return fail(t, PQPIPE_E_ALGO);
+            ret = fail(t, PQPIPE_E_ALGO);
+            goto out;
         }
         m = t->out + 5;
         n = build_ch(t, rnd, host, PQPIPE_GROUP_SECP384R1, share, P384_SHARE,
@@ -755,17 +901,20 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         br_sha256_update(&th, m, n);
         hs_drop(t, hs_ready(t));
         if (t->hs_len != 0) {
-            return fail(t, PQPIPE_E_PROTO);
+            ret = fail(t, PQPIPE_E_PROTO);
+            goto out;
         }
         r = seal(t, CT_HS);
         if (r != 0) {
-            return fail(t, r);
+            ret = fail(t, r);
+            goto out;
         }
     }
     if (peer == NULL
         || group != (hrr ? PQPIPE_GROUP_SECP384R1 : PQPIPE_GROUP_X25519MLKEM768)
         || plen != (hrr ? P384_SHARE : HYB_SSHARE)) {
-        return fail(t, PQPIPE_E_ALGO);
+        ret = fail(t, PQPIPE_E_ALGO);
+        goto out;
     }
 
     /* Shared secret: ML-KEM ss || X25519 ss, or the P-384 X coordinate */
@@ -787,21 +936,23 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     }
     t->info.group = group;
     t->info.cipher = PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256;
-    memset(dk, 0, sizeof(dk));
-    memset(share, 0, sizeof(share));
-    memset(rnd + R_MLKEM, 0, sizeof(rnd) - R_MLKEM);
+    pqp_zero(dk, sizeof(dk));
+    pqp_zero(share, sizeof(share));
+    pqp_zero(rnd + R_MLKEM, sizeof(rnd) - R_MLKEM);
     br_sha256_update(&th, t->hs, n);
     hs_drop(t, n);
     if (t->hs_len != 0) {
-        return fail(t, PQPIPE_E_PROTO);        /* must end with the record */
+        ret = fail(t, PQPIPE_E_PROTO);      /* must end with the record */
+        goto out;
     }
     if (!r && !FUZZING) {
-        return fail(t, PQPIPE_E_ALGO);
+        ret = fail(t, PQPIPE_E_ALGO);
+        goto out;
     }
 
     /* Handshake key schedule */
     hmac256(hs_sec, DERIVED0, 32, ss, sslen);
-    memset(ss, 0, sizeof(ss));
+    pqp_zero(ss, sizeof(ss));
     br_sha256_out(&th, h);
     expand(c_hs, 32, hs_sec, "c hs traffic", h, 32);
     expand(s_hs, 32, hs_sec, "s hs traffic", h, 32);
@@ -817,45 +968,64 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     set_keys(t, 0, s_hs);
 
     /* EncryptedExtensions: only acknowledgements of what we sent */
-    type = hs_next(t, &n, 1);
+    type = hs_next(t, &n, &ccs_left);
     if (type != 8) {
-        return fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        ret = fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        goto out;
     }
     c.p = t->hs + 4;
     c.e = t->hs + n;
     if (get(&c, 2) != c.e - c.p) {
-        return fail(t, PQPIPE_E_PROTO);
+        ret = fail(t, PQPIPE_E_PROTO);
+        goto out;
     }
+    ext_seen = 0;
     while (c.p < c.e) {
         type = (int)get(&c, 2);
-        if (take(&c, get(&c, 2)) == NULL || (type != 0 && type != 10)) {
-            return fail(t, PQPIPE_E_PROTO);
+        l = get(&c, 2);
+        v = take(&c, l);
+        if (v == NULL) {
+            ret = fail(t, PQPIPE_E_PROTO);
+            goto out;
+        }
+        if (type == 0 && l == 0 && !(ext_seen & 1u)) {
+            ext_seen |= 1u;                 /* RFC 6066 3: empty server_name */
+        } else if (type == 10 && l >= 4 && (l & 1) == 0 && !(ext_seen & 2u)
+                   && (((long)v[0] << 8) | v[1]) == l - 2) {
+            ext_seen |= 2u;                 /* RFC 8446 4.2.7: supported_groups */
+        } else {
+            ret = fail(t, PQPIPE_E_PROTO);
+            goto out;
         }
     }
     br_sha256_update(&th, t->hs, n);
     hs_drop(t, n);
 
     /* Certificate (a CertificateRequest is refused: no client auth) */
-    type = hs_next(t, &n, 1);
+    type = hs_next(t, &n, &ccs_left);
     if (type != 11) {
-        return fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        ret = fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        goto out;
     }
     c.p = t->hs + 4;
     c.e = t->hs + n;
     if (get(&c, 1) != 0) {
-        return fail(t, PQPIPE_E_PROTO);        /* request context must be empty */
+        ret = fail(t, PQPIPE_E_PROTO);      /* request context must be empty */
+        goto out;
     }
-    r = do_certs(t, &c, host, now, tas, ntas, &leaf, kbuf);
+    r = do_certs(t, &c, host, now, tas, pin_hashes, ntas, &leaf, kbuf);
     if (r != 0) {
-        return fail(t, r);
+        ret = fail(t, r);
+        goto out;
     }
     br_sha256_update(&th, t->hs, n);
     hs_drop(t, n);
 
     /* CertificateVerify over the transcript so far */
-    type = hs_next(t, &n, 1);
+    type = hs_next(t, &n, &ccs_left);
     if (type != 15) {
-        return fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        ret = fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        goto out;
     }
     c.p = t->hs + 4;
     c.e = t->hs + n;
@@ -863,7 +1033,8 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     r = (int)get(&c, 2);
     v = take(&c, r);
     if (v == NULL || c.p != c.e) {
-        return fail(t, PQPIPE_E_PROTO);
+        ret = fail(t, PQPIPE_E_PROTO);
+        goto out;
     }
     memset(cv, 0x20, 64);
     memcpy(cv + 64, "TLS 1.3, server CertificateVerify", 34);
@@ -874,15 +1045,17 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     t->info.sig_scheme = (unsigned)l;
     r = check_sig((unsigned)l, &leaf, cv, sizeof(cv), v, (size_t)r);
     if (r != 0 && !FUZZING) {
-        return fail(t, r);
+        ret = fail(t, r);
+        goto out;
     }
     br_sha256_update(&th, t->hs, n);
     hs_drop(t, n);
 
     /* Server Finished */
-    type = hs_next(t, &n, 1);
+    type = hs_next(t, &n, &ccs_left);
     if (type != 20) {
-        return fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        ret = fail(t, type < 0 ? type : PQPIPE_E_PROTO);
+        goto out;
     }
     if (FAULT(1)) {
         br_sha256_update(&th, "x", 1);
@@ -891,12 +1064,14 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     expand(k, 32, s_hs, "finished", NOCTX, 0);
     hmac256(k, k, 32, h, 32);
     if (n != 36 || (!ct_eq(k, t->hs + 4, 32) && !FUZZING)) {
-        return fail(t, PQPIPE_E_FINISHED);
+        ret = fail(t, PQPIPE_E_FINISHED);
+        goto out;
     }
     br_sha256_update(&th, t->hs, n);
     hs_drop(t, n);
     if (t->hs_len != 0) {
-        return fail(t, PQPIPE_E_PROTO);        /* key change at record end */
+        ret = fail(t, PQPIPE_E_PROTO);      /* key change at record end */
+        goto out;
     }
     br_sha256_out(&th, h);
 
@@ -906,7 +1081,8 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     t->out_len = 1;
     r = seal(t, CT_CCS);
     if (r != 0) {
-        return fail(t, r);
+        ret = fail(t, r);
+        goto out;
     }
     set_keys(t, 1, c_hs);
     expand(k, 32, c_hs, "finished", NOCTX, 0);
@@ -918,7 +1094,8 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     t->out_len = 36;
     r = seal(t, CT_HS);
     if (r != 0) {
-        return fail(t, r);
+        ret = fail(t, r);
+        goto out;
     }
 
     /* Application traffic keys */
@@ -926,23 +1103,35 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     set_keys(t, 1, k);
     expand(k, 32, ms, "s ap traffic", h, 32);
     set_keys(t, 0, k);
-    memset(hs_sec, 0, sizeof(hs_sec));
-    memset(c_hs, 0, sizeof(c_hs));
-    memset(s_hs, 0, sizeof(s_hs));
-    memset(ms, 0, sizeof(ms));
-    memset(k, 0, sizeof(k));
     t->state = 1;
-    return 0;
+
+out:
+    pqp_zero(rnd, sizeof(rnd));
+    pqp_zero(dk, sizeof(dk));
+    pqp_zero(share, sizeof(share));
+    pqp_zero(ss, sizeof(ss));
+    pqp_zero(hs_sec, sizeof(hs_sec));
+    pqp_zero(c_hs, sizeof(c_hs));
+    pqp_zero(s_hs, sizeof(s_hs));
+    pqp_zero(ms, sizeof(ms));
+    pqp_zero(h, sizeof(h));
+    pqp_zero(k, sizeof(k));
+    pqp_zero(&th, sizeof(th));
+    return ret;
 }
 
 /* Post-handshake messages: NewSessionTicket (ignored), KeyUpdate. */
 static int post_hs(pqpipe_conn *t, const unsigned char *b, size_t bn)
 {
     size_t n;
-    int r, req;
+    int r, req, msgs;
 
+    msgs = 0;
     r = hs_add(t, b, bn);
     while (r == 0 && (n = hs_ready(t)) > 0) {
+        if (++msgs > 1 && ++t->ctrl_recs > MAX_CTRL_RECS) {
+            return PQPIPE_E_PROTO;
+        }
         if (t->hs[0] == 24 && n == 5 && t->hs[4] <= 1) {
             req = t->hs[4];
             hs_drop(t, n);
@@ -957,8 +1146,10 @@ static int post_hs(pqpipe_conn *t, const unsigned char *b, size_t bn)
                     memcpy(t->out + 5, "\x18\x00\x00\x01\x00", 5);
                     t->out_len = 5;
                     r = seal(t, CT_HS);
-                    expand(t->wsec, 32, t->wsec, "traffic upd", NOCTX, 0);
-                    set_keys(t, 1, t->wsec);
+                    if (r == 0) {
+                        expand(t->wsec, 32, t->wsec, "traffic upd", NOCTX, 0);
+                        set_keys(t, 1, t->wsec);
+                    }
                 }
             }
         } else if (t->hs[0] == 4) {
@@ -983,7 +1174,10 @@ int pqpipe_write(pqpipe_conn *t, const void *data, size_t len)
     size_t k;
     int r;
 
-    if (t->state != 1 || t->wclosed) {
+    if (t == NULL || (len > 0 && data == NULL)) {
+        return PQPIPE_E_IO;
+    }
+    if ((t->state != 1 && t->state != 2) || t->wclosed) {
         return t->state == 3 ? t->err : PQPIPE_E_IO;
     }
     s = (const unsigned char *)data;
@@ -1010,7 +1204,10 @@ int pqpipe_flush(pqpipe_conn *t)
 {
     int r;
 
-    if (t->state != 1 || t->wclosed) {
+    if (t == NULL) {
+        return PQPIPE_E_IO;
+    }
+    if ((t->state != 1 && t->state != 2) || t->wclosed) {
         return t->state == 3 ? t->err : PQPIPE_E_IO;
     }
     if (t->out_len == 0) {
@@ -1026,6 +1223,13 @@ int pqpipe_read(pqpipe_conn *t, void *buf, size_t len)
     size_t n;
     int type, r;
 
+    if (t == NULL || (len > 0 && buf == NULL)) {
+        return PQPIPE_E_IO;
+    }
+    if (len == 0) {
+        return t->state == 2 ? 0 : t->state == 3 ? t->err
+             : t->state == 1 ? PQPIPE_E_WANT : PQPIPE_E_IO;
+    }
     while (t->app_len == 0) {
         if (t->state != 1) {
             return t->state == 2 ? 0 : t->state == 3 ? t->err : PQPIPE_E_IO;
@@ -1034,16 +1238,37 @@ int pqpipe_read(pqpipe_conn *t, void *buf, size_t len)
         if (type == PQPIPE_E_WANT) {
             return type;
         }
+        if (t->hs_len > 0 && type != CT_HS) {
+            /* RFC 8446 5.1: handshake messages must not interleave with data */
+            r = type < 0 ? type
+              : (type == CT_ALERT && n == 2 && !(b[0] == 1 && b[1] == 0))
+                ? alert_err(b, n)
+                : PQPIPE_E_PROTO;
+            return fail(t, r);
+        }
         if (type == CT_APP) {
+            if (n == 0) {
+                if (++t->ctrl_recs > MAX_CTRL_RECS) {
+                    return fail(t, PQPIPE_E_PROTO);
+                }
+                continue;
+            }
+            t->ctrl_recs = 0;
             t->app = b;
             t->app_len = n;
             continue;
         }
-        if (type == CT_ALERT && n == 2 && b[1] == 0) {
+        if (type == CT_ALERT && n == 2 && b[0] == 1 && b[1] == 0) {
             t->state = 2;           /* close_notify */
+            pqp_zero(t->rkey, sizeof(t->rkey));
+            pqp_zero(t->riv, sizeof(t->riv));
+            pqp_zero(t->rsec, sizeof(t->rsec));
             return 0;
         }
         if (type == CT_HS) {
+            if (++t->ctrl_recs > MAX_CTRL_RECS) {
+                return fail(t, PQPIPE_E_PROTO);
+            }
             r = post_hs(t, b, n);
         } else {
             r = type < 0 ? type : type == CT_ALERT ? alert_err(b, n) : PQPIPE_E_PROTO;
@@ -1063,19 +1288,22 @@ int pqpipe_read(pqpipe_conn *t, void *buf, size_t len)
 
 int pqpipe_idle(const pqpipe_conn *t)
 {
-    return t->state == 1 && t->app_len == 0 && t->in_len == t->rec_len
-        && t->out_len == 0;
+    return t != NULL && t->state == 1 && t->app_len == 0
+        && t->in_len == t->rec_len && t->out_len == 0;
 }
 
 size_t pqpipe_pending(const pqpipe_conn *t)
 {
-    return t->app_len;
+    return t != NULL ? t->app_len : 0;
 }
 
 int pqpipe_close_notify(pqpipe_conn *t)
 {
     int r;
 
+    if (t == NULL) {
+        return PQPIPE_E_IO;
+    }
     if (t->state == 3) {
         return t->err;
     }
@@ -1093,6 +1321,9 @@ int pqpipe_close_notify(pqpipe_conn *t)
         r = seal(t, CT_ALERT);
     }
     t->wclosed = 1;
+    pqp_zero(t->wkey, sizeof(t->wkey));
+    pqp_zero(t->wiv, sizeof(t->wiv));
+    pqp_zero(t->wsec, sizeof(t->wsec));
     return r != 0 ? fail(t, r) : 0;
 }
 

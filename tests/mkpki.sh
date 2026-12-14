@@ -60,6 +60,24 @@ cert v1int p256 root sha384 ""
 cert v1 p256 v1int sha256 "$(LEAF v1.test)"
 cert namec p256 root sha384 "$CAEXT\nnameConstraints=critical,permitted;DNS:namec.test"
 cert namecleaf p256 namec sha256 "$(LEAF namecleaf.test)"
+cert namecnc p256 root sha384 "$CAEXT\nnameConstraints=permitted;DNS:namecnc.test"
+cert namecncleaf p256 namecnc sha256 "$(LEAF namecncleaf.test)"
+cert int_eku p256 root sha384 "$CAEXT\nextendedKeyUsage=emailProtection"
+cert inteku p256 int_eku sha256 "$(LEAF inteku.test)"
+cert int_ekucrit p256 root sha384 "$CAEXT\nextendedKeyUsage=critical,emailProtection"
+cert intekucrit p256 int_ekucrit sha256 "$(LEAF intekucrit.test)"
+cert int_ekus p256 root sha384 "$CAEXT\nextendedKeyUsage=serverAuth"
+cert intekus p256 int_ekus sha256 "$(LEAF intekus.test)"
+$O genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 -out rint1024.key 2>/dev/null
+printf "%b\n" "$CAEXT" > rint1024.ext
+$O req -new -key rint1024.key -subj "/CN=rint1024" -out rint1024.csr 2>/dev/null
+$O x509 -req -in rint1024.csr -CA rroot.pem -CAkey rroot.key -sha256 -days 400 -extfile rint1024.ext -set_serial 0x$($O rand -hex 8) -out rint1024.pem 2>/dev/null
+cert rsa1024 p256 rint1024 sha256 "$(LEAF rsa1024.test)"
+# Forged cert with good's subject and key, but a different SAN (pin bypass check)
+cp good.key pinforge.key
+printf "%b\n" "$(LEAF pinforge.test)" > pinforge.ext
+$O req -new -key pinforge.key -subj "/CN=good" -out pinforge.csr 2>/dev/null
+$O x509 -req -in pinforge.csr -key pinforge.key -sha256 -days 400 -extfile pinforge.ext -set_serial 0x$($O rand -hex 8) -out pinforge.pem 2>/dev/null
 cert direct p256 self sha256 "$(LEAF direct.test)"
 cert rsaleaf rsa int sha256 "$(LEAF rsaleaf.test)"
 # corrupted signature: flip one byte near the end of good's signature
@@ -73,6 +91,8 @@ ch good int.pem; ch p384leaf int.pem; ch wild int.pem; ch noca int_noca.pem; ch 
 ch pathlen int_pl0b.pem int_pl0.pem; ch pathok int_pl1b.pem int_pl1.pem; ch eku int.pem; ch kuleaf int.pem
 ch crit int.pem; ch noncrit int.pem; ch expint int_exp.pem; ch future int.pem; ch expired int.pem; ch gentime int.pem
 ch nosan int.pem; ch rsaint; ch rsa384; ch rsachain rint.pem; ch v1 v1int.pem; ch namecleaf namec.pem
+ch namecncleaf namecnc.pem; ch inteku int_eku.pem; ch intekucrit int_ekucrit.pem; ch intekus int_ekus.pem
+ch rsa1024 rint1024.pem; ch pinforge
 ch direct; ch badsig int.pem; ch rsaleaf int.pem
 cat good.pem root.pem int.pem > chain_order.pem; cp good.key order.key   # wrong order: leaf, root, int
 cat good.pem > chain_noint.pem; cp good.key noint.key                      # missing intermediate

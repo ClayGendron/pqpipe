@@ -10,16 +10,17 @@
  * rejection of unknown critical extensions. All signature arithmetic is
  * BearSSL's.
  *
- * Path rules (same model as BearSSL's x509_minimal):
+ * Path rules:
  *   - the chain is used as sent, leaf first; no reordering or fetching;
- *   - direct trust: a non-CA anchor whose DN and key equal the leaf's;
+ *   - direct trust: a non-CA anchor whose exact DER SHA-256 matches the leaf;
  *   - otherwise walk up: stop at the first certificate whose issuer DN
  *     equals a CA anchor's DN and whose signature that anchor's key
  *     verifies; certificates after it are never parsed;
  *   - each step up requires issuer DN == parent subject DN (byte exact),
  *     parent is a v3 CA (basicConstraints cA), keyCertSign if keyUsage is
- *     present, pathLenConstraint respected, parent in its validity period,
- *     and the child's signature verifies with the parent's key.
+ *     present, serverAuth/anyEKU if extKeyUsage is present,
+ *     pathLenConstraint respected, parent in its validity period, and the
+ *     child's signature verifies with the parent's key.
  *
  * C89. Compatible with Mac OS X 10.0+.
  */
@@ -177,7 +178,7 @@ static int der_time(const unsigned char **p, const unsigned char *end,
     if (m <= 2) {
         y--;
     }
-    era = y / 400;
+    era = (y >= 0 ? y : y - 399) / 400;
     yoe = y - era * 400;
     doy = (153L * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
     *day = era * 146097L + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468L;
@@ -189,13 +190,19 @@ static int der_time(const unsigned char **p, const unsigned char *end,
 /* Certificate parsing                                                 */
 /* ------------------------------------------------------------------ */
 
-/* Strip the leading zero of a positive DER INTEGER; reject negatives. */
+/* Strict non-negative DER INTEGER: strip minimal sign-padding zero. */
 static int der_uint(const unsigned char **v, size_t *n)
 {
     if (*n == 0 || (**v & 0x80)) {
         return -1;
     }
-    while (*n > 1 && **v == 0) {
+    if (**v == 0) {
+        if (*n == 1) {
+            return 0;
+        }
+        if (((*v)[1] & 0x80) == 0) {
+            return -1;              /* non-minimal leading zero */
+        }
         (*v)++;
         (*n)--;
     }
@@ -226,7 +233,9 @@ static int parse_spki(const unsigned char **p, const unsigned char *end,
         }
     } else if (OID_EQ(o, on, OID_RSAKEY)) {
         key->key_type = BR_KEYTYPE_RSA;
-        if (a < ae && pqp_x509_der(&a, ae, 0x05, &o, &on) != 0) return -1;
+        if (a < ae && (pqp_x509_der(&a, ae, 0x05, &o, &on) != 0 || on != 0)) {
+            return -1;
+        }
     } else {
         return -1;
     }
@@ -248,11 +257,16 @@ static int parse_spki(const unsigned char **p, const unsigned char *end,
     be = b + n;
     if (pqp_x509_der(&b, be, 0x30, &a, &n) != 0 || b != be) return -1;
     ae = a + n;
-    if (pqp_x509_der(&a, ae, 0x02, &o, &on) != 0 || der_uint(&o, &on) != 0) return -1;
+    /* RSA modulus: 2048..4096 bits, odd; public exponent: odd, 3 <= e < 2^32. */
+    if (pqp_x509_der(&a, ae, 0x02, &o, &on) != 0 || der_uint(&o, &on) != 0
+        || on < 256 || on > 512 || (o[on - 1] & 1) == 0) {
+        return -1;
+    }
     key->key.rsa.n = (unsigned char *)o;
     key->key.rsa.nlen = on;
     if (pqp_x509_der(&a, ae, 0x02, &o, &on) != 0 || der_uint(&o, &on) != 0
-        || a != ae) {
+        || on < 1 || on > 4 || (o[on - 1] & 1) == 0
+        || (on == 1 && o[0] < 3) || a != ae) {
         return -1;
     }
     key->key.rsa.e = (unsigned char *)o;
@@ -268,7 +282,8 @@ static int parse_exts(const unsigned char *p, const unsigned char *end, cert_t *
     int id, crit;
 
     if (pqp_x509_der(&p, end, 0xA3, &v, &n) != 0 || p != end) return -1;
-    if (pqp_x509_der(&v, v + n, 0x30, &s, &n) != 0 || n == 0) return -1;
+    ve = v + n;
+    if (pqp_x509_der(&v, ve, 0x30, &s, &n) != 0 || v != ve || n == 0) return -1;
     se = s + n;
     seen = 0;
     while (s < se) {
@@ -283,6 +298,9 @@ static int parse_exts(const unsigned char *p, const unsigned char *end, cert_t *
         if (pqp_x509_der(&x, xe, 0x04, &v, &vn) != 0 || x != xe) return -1;
         ve = v + vn;
         id = (on == 3 && o[0] == 0x55 && o[1] == 0x1D) ? o[2] : 0;
+        if (id == 30) {
+            return -1;              /* nameConstraints unsupported: fail closed */
+        }
         if (id != EXT_KU && id != EXT_SAN && id != EXT_BC && id != EXT_EKU) {
             if (crit) {
                 return -1;          /* unknown critical extension */
@@ -314,7 +332,8 @@ static int parse_exts(const unsigned char *p, const unsigned char *end, cert_t *
             break;
         case EXT_KU:
             if (pqp_x509_der(&v, ve, 0x03, &b, &bn) != 0 || v != ve || bn < 1
-                || b[0] > 7) {
+                || b[0] > 7 || (bn == 1 && b[0] != 0)
+                || (bn > 1 && (b[bn - 1] & ((1u << b[0]) - 1u)) != 0)) {
                 return -1;
             }
             c->ku = bn > 1 ? b[1] : 0;
@@ -374,7 +393,9 @@ static int parse_cert(const unsigned char *der, size_t len, cert_t *c, int ancho
     } else if (OID_EQ(o, on, OID_RSA256) || OID_EQ(o, on, OID_RSA384)) {
         c->rsa = 1;
         c->hash = o[8] == 0x0C;
-        if (a < ae && pqp_x509_der(&a, ae, 0x05, &v, &n) != 0) return -1;
+        if (a < ae && (pqp_x509_der(&a, ae, 0x05, &v, &n) != 0 || n != 0)) {
+            return -1;
+        }
     } else if (anchor) {
         a = ae;                     /* an anchor's own signature is not used */
     } else {
@@ -458,9 +479,10 @@ static int name_match(const unsigned char *pat, size_t plen, const char *host)
     hlen = strlen(host);
     if (plen >= 2 && pat[0] == '*' && pat[1] == '.') {
         dot = strchr(host, '.');
-        if (dot == NULL || dot == host
+        if (dot == NULL || dot == host || plen < 5
+            || pat[2] == '.' || pat[plen - 1] == '.'
             || memchr(pat + 2, '.', plen - 2) == NULL) {
-            return 0;               /* no "*.com", no empty label */
+            return 0;               /* no "*.com", "*.com.", "*..com", empty label */
         }
         return (size_t)(host + hlen - dot) == plen - 1
             && same_name(pat + 1, dot, plen - 1);
@@ -472,35 +494,23 @@ static int host_ok(const cert_t *c, const char *host)
 {
     const unsigned char *p, *e, *v;
     size_t n;
+    int matched;
 
-    if (c->san == NULL) {
+    if (c->san == NULL || c->san_len == 0) {
         return 0;
     }
     p = c->san;
     e = p + c->san_len;
+    matched = 0;
     while (p < e) {
         if (*p == 0x82) {
             if (pqp_x509_der(&p, e, 0x82, &v, &n) != 0) return 0;
-            if (name_match(v, n, host)) return 1;
+            if (name_match(v, n, host)) matched = 1;
         } else if (e - p < 2 || pqp_x509_der(&p, e, *p, &v, &n) != 0) {
             return 0;
         }
     }
-    return 0;
-}
-
-static int same_key(const br_x509_pkey *a, const br_x509_pkey *b)
-{
-    if (a->key_type != b->key_type) {
-        return 0;
-    }
-    if (a->key_type == BR_KEYTYPE_EC) {
-        return a->key.ec.curve == b->key.ec.curve && a->key.ec.qlen == b->key.ec.qlen
-            && memcmp(a->key.ec.q, b->key.ec.q, a->key.ec.qlen) == 0;
-    }
-    return a->key.rsa.nlen == b->key.rsa.nlen && a->key.rsa.elen == b->key.rsa.elen
-        && memcmp(a->key.rsa.n, b->key.rsa.n, a->key.rsa.nlen) == 0
-        && memcmp(a->key.rsa.e, b->key.rsa.e, a->key.rsa.elen) == 0;
+    return matched;
 }
 
 size_t pqp_x509_hash(int sha384, const void *data, size_t len, unsigned char *out)
@@ -522,6 +532,30 @@ size_t pqp_x509_hash(int sha384, const void *data, size_t len, unsigned char *ou
     return 32;
 }
 
+int pqp_x509_ecdsa_vrfy(const unsigned char *hv, size_t hl,
+                        const br_ec_public_key *pk,
+                        const unsigned char *sig, size_t slen)
+{
+    const unsigned char *p, *e, *seq, *se, *rv, *sv;
+    size_t n, rn, sn;
+
+    p = sig;
+    e = sig + slen;
+    if (pqp_x509_der(&p, e, 0x30, &seq, &n) != 0 || p != e) {
+        return 0;
+    }
+    se = seq + n;
+    if (pqp_x509_der(&seq, se, 0x02, &rv, &rn) != 0 || der_uint(&rv, &rn) != 0
+        || (rn == 1 && rv[0] == 0)) {
+        return 0;
+    }
+    if (pqp_x509_der(&seq, se, 0x02, &sv, &sn) != 0 || der_uint(&sv, &sn) != 0
+        || (sn == 1 && sv[0] == 0) || seq != se) {
+        return 0;
+    }
+    return br_ecdsa_i31_vrfy_asn1(&br_ec_prime_i31, hv, hl, pk, sig, slen) == 1;
+}
+
 /* Signature of c under key k. Returns 1 if valid. */
 static int sig_ok(const cert_t *c, const br_x509_pkey *k)
 {
@@ -538,17 +572,19 @@ static int sig_ok(const cert_t *c, const br_x509_pkey *k)
             && memcmp(hr, hv, hl) == 0;
     }
     return k->key_type == BR_KEYTYPE_EC
-        && br_ecdsa_i31_vrfy_asn1(&br_ec_prime_i31, hv, hl, &k->key.ec,
-                                  c->sig, c->sig_len) == 1;
+        && pqp_x509_ecdsa_vrfy(hv, hl, &k->key.ec, c->sig, c->sig_len);
 }
 
 int pqp_x509_verify_chain(const unsigned char *const *certs,
                           const size_t *lens, size_t n, const char *host,
                           time_t now, const br_x509_trust_anchor *tas,
-                          size_t ntas, br_x509_pkey *leaf_key,
-                          size_t *path_len, size_t *anchor)
+                          const pqp_sha256 *pin_hashes, size_t ntas,
+                          br_x509_pkey *leaf_key, size_t *path_len,
+                          size_t *anchor)
 {
     cert_t cur, up;
+    unsigned char leaf_hash[32];
+    int hashed_leaf;
     long day, sec;
     size_t i, j;
     const br_x509_trust_anchor *ta;
@@ -561,7 +597,8 @@ int pqp_x509_verify_chain(const unsigned char *const *certs,
         anchor = &dummy_anchor;
     }
 
-    if (n == 0 || now < 0) {
+    if (certs == NULL || lens == NULL || host == NULL || leaf_key == NULL
+        || n == 0 || now < 0) {
         return X509_E_BAD;
     }
     day = (long)(now / 86400);
@@ -580,14 +617,21 @@ int pqp_x509_verify_chain(const unsigned char *const *certs,
     if ((cur.ku >= 0 && !(cur.ku & 0x80)) || cur.eku == 0) {
         return X509_E_BAD;
     }
-    for (j = 0; j < ntas; j++) {
-        ta = &tas[j];
-        if (!(ta->flags & BR_X509_TA_CA) && ta->dn.len == cur.subject_len
-            && memcmp(ta->dn.data, cur.subject, cur.subject_len) == 0
-            && same_key(&ta->pkey, &cur.key)) {
-            *path_len = 1;
-            *anchor = j;
-            return X509_OK;         /* direct trust */
+    if (pin_hashes != NULL) {
+        hashed_leaf = 0;
+        for (j = 0; j < ntas; j++) {
+            ta = &tas[j];
+            if (!(ta->flags & BR_X509_TA_CA)) {
+                if (!hashed_leaf) {
+                    pqp_x509_hash(0, certs[0], lens[0], leaf_hash);
+                    hashed_leaf = 1;
+                }
+                if (memcmp(pin_hashes[j].b, leaf_hash, 32) == 0) {
+                    *path_len = 1;
+                    *anchor = j;
+                    return X509_OK;     /* direct trust: exact DER SHA-256 */
+                }
+            }
         }
     }
     for (i = 0; i < X509_MAX_CHAIN; i++) {
@@ -613,7 +657,7 @@ int pqp_x509_verify_chain(const unsigned char *const *certs,
         }
         /* i = number of intermediates below up (the leaf does not count) */
         if (up.version != 2 || !up.ca || (up.ku >= 0 && !(up.ku & 0x04))
-            || (up.pathlen >= 0 && (long)i > up.pathlen)) {
+            || up.eku == 0 || (up.pathlen >= 0 && (long)i > up.pathlen)) {
             return X509_E_BAD;
         }
         if (!in_validity(&up, day, sec)) {

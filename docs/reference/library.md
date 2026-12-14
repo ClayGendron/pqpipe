@@ -123,14 +123,15 @@ int pqpipe_trust_add_pem_file(pqpipe_trust *trust, const char *path,
 ```
 
 Reads every `-----BEGIN CERTIFICATE-----` (or `X509 CERTIFICATE`) block
-of a PEM file. Other PEM objects and blocks with bad base64 are skipped.
-Each certificate that parses is added: a CA certificate becomes a trust
-anchor, a non-CA certificate a pinned leaf. Only ECDSA P-256, P-384 and
-RSA keys are accepted.
+of a PEM file (at most 1 MB per certificate). Other PEM objects and
+blocks with bad base64 are skipped. Each certificate that parses is
+added: a CA certificate becomes a trust anchor, a non-CA certificate a
+pinned leaf (exact DER SHA-256 match). Only ECDSA P-256, P-384 and RSA
+(2048–4096 bit, odd exponent `3 <= e < 2^32`) keys are accepted.
 
 Returns the number added (> 0), or -1 with a NUL-terminated message in
 `err` (`cannot open CA file PATH` or `no usable certificates in CA file
-PATH`). `err` must point to `err_size` bytes. The file is read one line
+PATH`) if `err != NULL` and `err_size > 0`. The file is read one line
 and one certificate at a time.
 
 ### `pqpipe_trust_add_der`
@@ -170,7 +171,7 @@ int pqpipe_handshake(pqpipe_conn *c, const char *host, pqpipe_read_fn rd,
                      time_t now);
 ```
 
-Runs the whole TLS 1.3 handshake on a zeroed `c`.
+Clears `c` and runs the whole TLS 1.3 handshake.
 
 - `host`: server name for SNI and the certificate check, 1 to 253 bytes,
   not an IP address literal (IP SANs are not supported).
@@ -184,8 +185,8 @@ Runs the whole TLS 1.3 handshake on a zeroed `c`.
 
 Returns 0, or a `PQPIPE_E_*` code. On failure pqpipe sends the server a
 fatal alert where it helps (not for I/O errors or after a received
-alert), and the connection is dead: every later call returns the same
-code.
+alert), wipes connection keys, and marks the connection dead: every
+later call returns the same code.
 
 Blocking: reads until the server's Finished arrives. Stack: about 24 KB
 ([sizes](sizes.md)).
@@ -198,8 +199,9 @@ int pqpipe_write(pqpipe_conn *c, const void *data, size_t len);
 
 Buffers `data`. Each full 16,384-byte record is encrypted and sent at
 once; the rest waits for `pqpipe_flush`. Returns 0 or a `PQPIPE_E_*`
-code. `PQPIPE_E_IO` before the handshake or after `pqpipe_close_notify`.
-Blocks while the write callback blocks.
+code. `PQPIPE_E_IO` before the handshake or after `pqpipe_close_notify`
+(writes remain permitted after the peer's `close_notify` until ours is
+sent). Blocks while the write callback blocks.
 
 ### `pqpipe_flush`
 
@@ -220,15 +222,18 @@ Returns:
 
 - `> 0`: that many bytes of application data were copied to `buf`;
 - `0`: the server sent close_notify (and every later call returns 0);
-- `PQPIPE_E_WANT`: the read callback returned `PQPIPE_WOULDBLOCK`; the
-  partial record is kept; call again when the socket is readable;
+- `PQPIPE_E_WANT`: the read callback returned `PQPIPE_WOULDBLOCK` (or
+  `len == 0` on an open connection); any partial record is kept; call
+  again when the socket is readable;
 - another `PQPIPE_E_*` code: the connection failed. `PQPIPE_E_EOF`
   means TCP ended without close_notify. Before the handshake:
   `PQPIPE_E_IO`.
 
 It handles post-handshake messages on the way: NewSessionTicket is
 ignored; KeyUpdate updates the read key and, if the server asks, sends a
-KeyUpdate and updates the write key (flushing buffered data first).
+KeyUpdate and updates the write key (flushing buffered data first). More
+than 32 consecutive non-data records (empty records, tickets, or
+KeyUpdates) fail with `PQPIPE_E_PROTO`.
 
 ### `pqpipe_pending`
 
@@ -245,10 +250,10 @@ callback. Use it before waiting in `select()`.
 int pqpipe_close_notify(pqpipe_conn *c);
 ```
 
-Flushes buffered data, then sends close_notify. After it you cannot
-write, but you can still read until the server closes (TLS 1.3
-half-close). Calling it again returns 0. `PQPIPE_E_IO` before the
-handshake. It never closes your socket.
+Flushes buffered data, sends close_notify, and wipes the write keys.
+After it you cannot write, but you can still read until the server
+closes (TLS 1.3 half-close). Calling it again returns 0. `PQPIPE_E_IO`
+before the handshake. It never closes your socket.
 
 ### `pqpipe_idle`
 
@@ -258,6 +263,15 @@ int pqpipe_idle(const pqpipe_conn *c);
 
 1 if the connection is open and nothing is buffered in either direction
 (no unread plaintext, no partial record, no unsent data); else 0.
+
+### `pqpipe_zero`
+
+```c
+void pqpipe_zero(pqpipe_conn *c);
+```
+
+Wipes all keys, secrets and buffers in `c` using a non-elidable volatile
+loop. NULL is allowed. Call this after you finish using a connection.
 
 ## Names
 
