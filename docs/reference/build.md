@@ -65,10 +65,11 @@ Release objects (`pqpipe`, `libpqpipe.a`):
 - `pqpipe` only: `-flto` if accepted.
 - Link, macOS: `-dead_strip -exported_symbol _main -no_function_starts`
   (plus `-no_data_const` only with `TINY=1`), each only if the linker
-  accepts it; with clang and LTO also `-mllvm
-  -enable-machine-outliner=always -mllvm -tail-merge-size=1`. Other
-  systems: `--gc-sections` and `-s`, plus `-z relro -z now -z
-  noexecstack` when `TINY=0`.
+  accepts it; with LTO also `-mllvm -enable-machine-outliner=always` and
+  `-mllvm -tail-merge-size=1`, each only if the linker's LTO plugin
+  accepts it (older Xcode versions lack the outliner). Other systems:
+  `--gc-sections` and `-s`, plus `-z relro -z now -z noexecstack` when
+  `TINY=0`, each if accepted.
 - Include paths: `-Isrc -isystem vendor/bearssl/inc -Ivendor/mlkem-native
   -Ivendor/mlkem-native/mlkem` (`-isystem` hides BearSSL's `static
   inline` from `-pedantic`).

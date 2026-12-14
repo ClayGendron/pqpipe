@@ -30,7 +30,7 @@ pqpipe -v HOST:PORT
   pqpipe inherits CodeOSX's environment, so a user's `PQPIPE_CA_FILE`
   applies.
 - stdin and stdout are the same `AF_UNIX` stream socket (one end of a
-  `socketpair`); stderr is a pipe. Other file descriptors are closed.
+  `socketpair`); stderr is a pipe. File descriptors 3 to 255 are closed.
 - pqpipe runs in its own process group.
 
 ## What pqpipe must do
@@ -38,9 +38,9 @@ pqpipe -v HOST:PORT
 | # | Behaviour | Where in pqpipe |
 |---|---|---|
 | 1 | Accept `-v HOST:PORT` and connect to `HOST:PORT`, using `HOST` as the server name. | `main` |
-| 2 | Print, after a successful handshake and before writing any application data to stdout, a stderr line containing ` TLS 1.` and ending in `\n`, of the form `pqpipe: TLS 1.3, TLS_CHACHA20_POLY1305_SHA256, group GROUP (0xCODE)`. CodeOSX waits for it as "handshake done". | `main`, `-v` |
+| 2 | Print, after a successful handshake and before writing any application data to stdout, a stderr line starting with `pqpipe: TLS 1.` and ending in `\n`, of the form `pqpipe: TLS 1.3, TLS_CHACHA20_POLY1305_SHA256, group GROUP (0xCODE)`. CodeOSX waits for it as "handshake done". | `main`, `-v` |
 | 3 | In that line, the word after `group ` (up to a space or newline) is the group name: `X25519MLKEM768` or `secp384r1`. The 7 characters starting at `TLS 1.` (`TLS 1.3`) are shown too. CodeOSX shows both in `/status`. | `main` |
-| 4 | Print no other line containing ` TLS 1.`: not the `connected to` line, not the usage text, not any error message. (Before 2026-12-13 the "no common parameters" error did contain it.) | `main`, `pqpipe_strerror` |
+| 4 | Print no other line starting with `pqpipe: TLS 1.`. CodeOSX checks only the start of each line, but pqpipe goes further: no other line contains ` TLS 1.` at all (not the `connected to` line, the usage text or any error message), so an older CodeOSX that searched anywhere in the line is safe too. (Before 2026-12-13 the "no common parameters" error did contain it.) | `main`, `pqpipe_strerror` |
 | 5 | On failure, print one error line on stderr and exit non-zero. CodeOSX shows the last non-empty stderr line. | `die`, `tls_die` |
 | 6 | Exit status 2 or more for usage and configuration errors; 1 for connection and TLS failures. CodeOSX does not retry when the status is 2 or more. | `main` |
 | 7 | Certificate failures contain the word `certificate`; alerts from the server contain the word `alert`. CodeOSX does not retry those either. | `pqpipe_strerror`, `tls_die` |

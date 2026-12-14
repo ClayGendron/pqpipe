@@ -103,9 +103,14 @@ LD_GC     := $(call ld-option,-Wl$(comma)-dead_strip) \
 ifeq ($(TINY),1)
 LD_GC     += $(call ld-option,-Wl$(comma)-no_data_const)
 endif
+# LLVM options for link-time code generation, each tried with -flto so the
+# linker's LTO plugin sees it (older plugins lack the outliner option).
 ifneq ($(OPT_LTO),)
-ifneq ($(shell $(CC) --version 2>/dev/null | grep -c clang),0)
-LD_GC     += -Wl,-mllvm,-enable-machine-outliner=always -Wl,-mllvm,-tail-merge-size=1
+ifneq ($(call ld-option,-flto -Wl$(comma)-mllvm$(comma)-enable-machine-outliner=always),)
+LD_GC     += -Wl,-mllvm,-enable-machine-outliner=always
+endif
+ifneq ($(call ld-option,-flto -Wl$(comma)-mllvm$(comma)-tail-merge-size=1),)
+LD_GC     += -Wl,-mllvm,-tail-merge-size=1
 endif
 endif
 else

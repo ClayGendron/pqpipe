@@ -3,9 +3,11 @@
 ## Why it exists
 
 CodeOSX is a Claude client for Macs from Mac OS X 10.0 (2001) onward.
-Those systems cannot reach api.anthropic.com on their own: their TLS
-libraries stop at TLS 1.0 or 1.2, with old ciphers and old root
-certificates. CodeOSX needed a TLS client it could carry with it that
+Mac OS X 10.0 to 10.8 cannot reach api.anthropic.com on their own:
+their TLS has no TLS 1.2, and the API needs TLS 1.2 or newer. Later systems can
+(TLS 1.2 through SecureTransport from 10.9, TLS 1.3 through
+Network.framework from 10.14), but only macOS 26 adds post-quantum key
+exchange. CodeOSX needed a TLS client it could carry with it that
 runs on all of them, is small, and, since it was being written anyway,
 protects against record-now-decrypt-later.
 
