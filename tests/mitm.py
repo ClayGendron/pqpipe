@@ -19,11 +19,13 @@ def modify_ch(r):
     if kind == 'tamper-ch':
         body[5 + 4 + 2] ^= 1            # first byte of client random
     if kind == 'downgrade13':
-        # cipher 0x1303 -> 0xcca9 and supported_versions ext type -> 0x0a0a
-        i = bytes(body).find(b'\x00\x02\x13\x03')
-        body[i + 2:i + 4] = b'\xcc\xa9'
+        # ciphers 0x1303/1302/1301 -> TLS 1.2 suites and supported_versions -> 0x0a0a
+        i = bytes(body).find(b'\x00\x06\x13\x03\x13\x02\x13\x01')
+        if i >= 0:
+            body[i + 2:i + 8] = b'\xcc\xa9\xc0\x30\xc0\x2f'
         i = bytes(body).find(b'\x00\x2b\x00\x03\x02\x03\x04')
-        body[i:i + 2] = b'\x0a\x0a'
+        if i >= 0:
+            body[i:i + 2] = b'\x0a\x0a'
     return bytes(body)
 def process(src, dst, rec):
     """return (bytes_to_send, close_after)"""
@@ -52,6 +54,8 @@ def process(src, dst, rec):
             return rec.replace(b'\x00\x33\x00\x02\x00\x18', b'\x00\x33\x00\x02\x00\x17'), False
         if kind == 'hrr-x25519' and b'\x00\x33\x00\x02\x00\x18' in rec:
             return rec.replace(b'\x00\x33\x00\x02\x00\x18', b'\x00\x33\x00\x02\x00\x1d'), False
+        if kind == 'hrr-p521' and b'\x00\x33\x00\x02\x00\x18' in rec:
+            return rec.replace(b'\x00\x33\x00\x02\x00\x18', b'\x00\x33\x00\x02\x00\x19'), False
         if kind == 'trunc-hs':
             return rec[:5 + (len(rec) - 5) // 2], True
     if typ == 20:

@@ -34,16 +34,18 @@ with a quantum computer **at the time of the connection** could
 impersonate the server, but such an attacker does not exist today. When
 post-quantum certificates arrive, authentication needs an upgrade too.
 
-## The fallback: secp384r1
+## Classical fallback and strict mode (`-P`)
 
-If a server does not support X25519MLKEM768 but supports the classical
-curve secp384r1 (P-384), it can ask pqpipe to retry with that curve.
-pqpipe agrees, because P-384 is the strongest classical option and
-many servers have it. That connection is **not** protected against
-record-now-decrypt-later. `-v` shows `group secp384r1` in that case,
-and the library reports it in `info.group`.
+If a server does not support `X25519MLKEM768`, it can ask pqpipe via a
+HelloRetryRequest to retry with a classical group (`secp384r1`,
+`x25519`, or `secp256r1`, in that preference order). That connection is
+**not** protected against record-now-decrypt-later. `-v` shows the
+negotiated group (for example `group x25519`), and the library reports
+it in `info.group`.
 
-pqpipe never uses P-256 or X25519 alone for the key exchange.
+Pass `-P` (or `PQPIPE_F_STRICT_GROUPS` in `pqpipe_handshake_opts`) to
+forbid `x25519` and `secp256r1` and allow only `X25519MLKEM768` and
+`secp384r1`.
 
 ## Downgrade attacks
 

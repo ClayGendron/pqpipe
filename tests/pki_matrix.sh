@@ -15,6 +15,7 @@ t() { # name cafile expect [verify-name]
 }
 t good.test "" OK
 t p384leaf.test "" OK
+t rsaleaf.test "" OK
 t a.wild.test "" OK
 t a.b.wild.test "" -20
 t wild.test "" -20

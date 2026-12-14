@@ -11,7 +11,7 @@ that verifies wins.
 - The server name (`-n`, else the host).
 - The current time, `time(NULL)`.
 - The trust store: the [embedded anchors](trust-anchors.md) plus any
-  certificates from `-c` / `PQPIPE_CA_FILE`.
+  certificates from `-S` (system CA bundle) and `-c` / `PQPIPE_CA_FILE`.
 
 ## Parsing (every certificate that is examined)
 
@@ -117,6 +117,6 @@ SHA-256 or SHA-384 DigestInfo.
 
 ## After validation
 
-The leaf key must be ECDSA P-256 or P-384, since it signs the
-CertificateVerify (else `PQPIPE_E_KEYTYPE`). See the
+The leaf key must be ECDSA (P-256 or P-384) or RSA (2048–4096 bit),
+since it signs the CertificateVerify (else `PQPIPE_E_KEYTYPE`). See the
 [protocol profile](protocol.md).

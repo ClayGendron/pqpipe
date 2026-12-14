@@ -70,6 +70,11 @@ int pqp_x509_ecdsa_vrfy(const unsigned char *hv, size_t hl,
                         const br_ec_public_key *pk,
                         const unsigned char *sig, size_t slen);
 
+/* RSA-PSS verification (RFC 8017 9.1.2, MGF1 + sLen == hLen). */
+int pqp_x509_rsapss_vrfy(int sha384, const unsigned char *hv, size_t hl,
+                         const br_rsa_public_key *pk,
+                         const unsigned char *sig, size_t slen);
+
 /* Non-elidable memory wipe (volatile byte loop). */
 void pqp_zero(void *p, size_t n);
 

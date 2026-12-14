@@ -67,8 +67,9 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size)
     g_off = 0;
     g_nb = 0;
     g_want_flip = 0;
-    n = pqpipe_handshake(&t, (data[0] & 0x40) ? "good.test" : "api.anthropic.com",
-                         rd, wr, NULL, g_trust, g_now);
+    n = pqpipe_handshake_opts(&t, (data[0] & 0x40) ? "good.test" : "api.anthropic.com",
+                              rd, wr, NULL, g_trust, g_now,
+                              (data[0] & 0x08) ? PQPIPE_F_STRICT_GROUPS : 0u);
     if (getenv("FUZZ_VERBOSE")) fprintf(stderr, "handshake %d\n", n);
     if (n == 0) {
         g_nb = (data[0] & 0x10) != 0;

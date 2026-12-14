@@ -211,14 +211,42 @@ group_case() {
         bad "$d: exit $got (want $want): $(tail -1 "$TMP/err")"
     fi
 }
+strict_case() {
+    d=$1; want=$2; pat=$3; shift 3
+    server $GOOD -www "$@"
+    printf "$GET" | $PQ -P 127.0.0.1:$PORT >"$TMP/out" 2>"$TMP/err"
+    got=$?
+    stop
+    if [ $got -eq $want ] && grep -q -- "$pat" "$TMP/err" \
+       && { [ $want -ne 0 ] || grep -q "^HTTP/1.0 200 ok" "$TMP/out"; }; then
+        ok "$d: exit $got, $(grep -o -- "$pat.*" "$TMP/err" | head -1 | cut -c1-60)"
+    else
+        bad "$d: exit $got (want $want): $(tail -1 "$TMP/err")"
+    fi
+}
 group_case "server X25519MLKEM768" 0 "group X25519MLKEM768 (0x11ec)" -groups X25519MLKEM768
 group_case "server secp384r1 only (HelloRetryRequest)" 0 "group secp384r1 (0x0018)" -groups secp384r1
 group_case "server prefers secp384r1, has X25519MLKEM768" 0 "group X25519MLKEM768 (0x11ec)" -groups secp384r1:X25519MLKEM768
-group_case "server P-256 only: refused" 1 "alert 40 (handshake_failure)" -groups P-256
-group_case "server X25519 only: refused" 1 "alert 40 (handshake_failure)" -groups X25519
+group_case "server X25519 only (HelloRetryRequest)" 0 "group x25519 (0x001d)" -groups X25519
+group_case "server P-256 only (HelloRetryRequest)" 0 "group secp256r1 (0x0017)" -groups P-256
+group_case "server stateless cookie HRR (X25519MLKEM768)" 0 "group X25519MLKEM768 (0x11ec)" -groups X25519MLKEM768 -stateless
+group_case "server TLS_AES_256_GCM_SHA384 only" 0 "TLS_AES_256_GCM_SHA384" -groups X25519MLKEM768 -ciphersuites TLS_AES_256_GCM_SHA384
+group_case "server TLS_AES_128_GCM_SHA256 only" 0 "TLS_AES_128_GCM_SHA256" -groups X25519MLKEM768 -ciphersuites TLS_AES_128_GCM_SHA256
 group_case "server TLS 1.2 only: refused" 1 "alert 70 (protocol_version)" -tls1_2
-group_case "server RSA certificate: refused" 1 "alert 40 (handshake_failure)" -cert rsaleaf.pem -cert_chain int.pem -key rsaleaf.key
-group_case "server ChaCha20 disabled: refused" 1 "alert 40 (handshake_failure)" -ciphersuites TLS_AES_128_GCM_SHA256
+group_case "server P-521 only: refused" 1 "alert 40 (handshake_failure)" -groups P-521
+strict_case "strict -P with secp384r1 only" 0 "group secp384r1 (0x0018)" -groups secp384r1
+strict_case "strict -P with P-256 only: refused" 1 "alert 40 (handshake_failure)" -groups P-256
+strict_case "strict -P with X25519 only: refused" 1 "alert 40 (handshake_failure)" -groups X25519
+server -cert rsaleaf.pem -cert_chain int.pem -key rsaleaf.key -www -groups X25519MLKEM768
+printf "$GET" | $BIN -v -c $K/cafile.pem -n rsaleaf.test 127.0.0.1:$PORT >"$TMP/out" 2>"$TMP/err"
+got=$?
+stop
+if [ $got -eq 0 ] && grep -q "leaf RSA 2048, signature rsa_pss_rsae_sha" "$TMP/err" \
+   && grep -q "^HTTP/1.0 200 ok" "$TMP/out"; then
+    ok "server RSA certificate (RSA-PSS): exit 0, $(grep -o 'leaf RSA .*' "$TMP/err" | head -1)"
+else
+    bad "server RSA certificate (RSA-PSS): exit $got: $(tail -1 "$TMP/err")"
+fi
 
 # examples/spawn.c: pqpipe as a child process with pipes (as CodeOSX runs it)
 server $GOOD -www -groups X25519MLKEM768
@@ -315,13 +343,13 @@ done
 stop
 
 # record-level MITM (tests/mitm.py) in front of a local server
-mitm_case() { # mode groups expect
+mitm_case() { # mode groups expect [flags]
     server $GOOD -www -groups $2
     MP=$((PORT + 500))
     python3 -I tests/mitm.py $MP 127.0.0.1 $PORT $1 2>"$TMP/mitm.log" &
     MPID=$!
     sleep 0.7                       # mitm.py accepts exactly one connection
-    r=$($T/tlsprobe 127.0.0.1 $MP good.test $K/cafile.pem 2>&1)
+    r=$($T/tlsprobe 127.0.0.1 $MP good.test $K/cafile.pem 0 - "${4:-0}" 2>&1)
     kill $MPID 2>/dev/null; wait $MPID 2>/dev/null
     stop
     case "$r" in OK*) g=OK;; *) g=$(echo "$r" | awk '{print $1 " " $2}');; esac
@@ -338,8 +366,9 @@ mitm_case downgrade13 X25519MLKEM768 "HANDSHAKE_FAIL -5|HANDSHAKE_FAIL -296"
 # secp384r1 answers CH2 with a second HRR, which is refused (-3)
 mitm_case fake-hrr X25519MLKEM768:secp384r1 "HANDSHAKE_FAIL -4"
 mitm_case fake-hrr X25519MLKEM768 "HANDSHAKE_FAIL -3"
-mitm_case hrr-p256 secp384r1 "HANDSHAKE_FAIL -5"
-mitm_case hrr-x25519 secp384r1 "HANDSHAKE_FAIL -5"
+mitm_case hrr-p521 secp384r1 "HANDSHAKE_FAIL -5"
+mitm_case hrr-p256 secp384r1 "HANDSHAKE_FAIL -5" 1
+mitm_case hrr-x25519 secp384r1 "HANDSHAKE_FAIL -5" 1
 mitm_case trunc-hs X25519MLKEM768 "HANDSHAKE_FAIL -2"
 mitm_case tamper-23:1 X25519MLKEM768 "HANDSHAKE_FAIL -4"
 mitm_case drop-23:2 X25519MLKEM768 "HANDSHAKE_FAIL -4"

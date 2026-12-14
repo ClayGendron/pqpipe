@@ -36,7 +36,7 @@ All negative.
 | `PQPIPE_E_FINISHED` | -7 | Server Finished does not match the transcript. |
 | `PQPIPE_E_RANDOM` | -8 | `/dev/urandom` cannot be read. |
 | `PQPIPE_E_WANT` | -9 | Non-blocking read: no data yet. Not an error; call again later. |
-| `PQPIPE_E_KEYTYPE` | -10 | Server certificate key is not ECDSA P-256 or P-384. |
+| `PQPIPE_E_KEYTYPE` | -10 | Server certificate key type is not supported (ECDSA P-256/P-384 or RSA 2048–4096). |
 | `PQPIPE_E_X509` | -16 | Base of the certificate errors. Never returned itself. |
 | `PQPIPE_E_X509_BAD` | -17 | Certificate malformed, unsupported, or violates a constraint. |
 | `PQPIPE_E_X509_EXPIRED` | -18 | A certificate is outside its validity period. |
@@ -48,9 +48,14 @@ All negative.
 
 | Macro | Value | Meaning |
 |---|---|---|
-| `PQPIPE_GROUP_X25519MLKEM768` | `0x11EC` | Hybrid group. |
-| `PQPIPE_GROUP_SECP384R1` | `0x0018` | Classical fallback group, only after a HelloRetryRequest. |
-| `PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256` | `0x1303` | The only cipher suite. |
+| `PQPIPE_GROUP_X25519MLKEM768` | `0x11EC` | Hybrid post-quantum group (key share sent in initial ClientHello). |
+| `PQPIPE_GROUP_SECP384R1` | `0x0018` | Classical fallback group via HelloRetryRequest. |
+| `PQPIPE_GROUP_X25519` | `0x001D` | Classical fallback group via HelloRetryRequest (omitted with `PQPIPE_F_STRICT_GROUPS`). |
+| `PQPIPE_GROUP_SECP256R1` | `0x0017` | Classical fallback group via HelloRetryRequest (omitted with `PQPIPE_F_STRICT_GROUPS`). |
+| `PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256` | `0x1303` | Preferred cipher suite (ChaCha20-Poly1305, SHA-256). |
+| `PQPIPE_CIPHER_AES_256_GCM_SHA384` | `0x1302` | AES-256-GCM with SHA-384 key schedule and transcript. |
+| `PQPIPE_CIPHER_AES_128_GCM_SHA256` | `0x1301` | AES-128-GCM with SHA-256 key schedule and transcript. |
+| `PQPIPE_F_STRICT_GROUPS` | `1u` | Flag for `pqpipe_handshake_opts()`: offer only `X25519MLKEM768` and `secp384r1`. |
 | `PQPIPE_WOULDBLOCK` | -2 | Return value for a read callback with no data on a non-blocking socket (after the handshake only). |
 | `PQPIPE_REC_MAX` | 16640 | Largest TLSCiphertext fragment accepted (2^14 + 256). |
 | `PQPIPE_HS_MAX` | 16384 | Largest handshake message accepted, header included. |
@@ -86,19 +91,19 @@ are zero before.
 
 | Field | Meaning |
 |---|---|
-| `unsigned group` | `PQPIPE_GROUP_X25519MLKEM768` or `PQPIPE_GROUP_SECP384R1`. |
-| `unsigned cipher` | Always `PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256`. |
-| `unsigned sig_scheme` | CertificateVerify scheme: `0x0403` (ecdsa_secp256r1_sha256) or `0x0503` (ecdsa_secp384r1_sha384). |
-| `unsigned leaf_bits` | Leaf key curve size: 256 or 384. |
+| `unsigned group` | `PQPIPE_GROUP_X25519MLKEM768`, `PQPIPE_GROUP_SECP384R1`, `PQPIPE_GROUP_X25519`, or `PQPIPE_GROUP_SECP256R1`. |
+| `unsigned cipher` | `PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256`, `PQPIPE_CIPHER_AES_256_GCM_SHA384`, or `PQPIPE_CIPHER_AES_128_GCM_SHA256`. |
+| `unsigned sig_scheme` | CertificateVerify scheme: `0x0403` (`ecdsa_secp256r1_sha256`), `0x0503` (`ecdsa_secp384r1_sha384`), `0x0804` (`rsa_pss_rsae_sha256`), or `0x0805` (`rsa_pss_rsae_sha384`). |
+| `unsigned leaf_bits` | Leaf key size in bits (256 or 384 for ECDSA; 2048 to 4096 for RSA). |
 | `unsigned chain_len` | Certificates the server sent. |
 | `unsigned path_len` | Certificates used up to the trust anchor, leaf included. |
 | `char anchor_cn[64]` | Common name of the trust anchor, NUL-terminated, non-printable bytes as `?`; `""` if it has none. |
 
 ### `pqpipe_conn`
 
-One connection: 49,808 bytes on 64-bit macOS, almost all of it three
-buffers (`in`, `out`, `hs`). Make it static or allocate it; do not put
-it on a small stack. Zero it before `pqpipe_handshake`. Only `info` is
+One connection: about 49 KB, almost all of it three buffers (`in`,
+`out`, `hs`). Make it static or allocate it; do not put it on a small
+stack. Cleared at the start of `pqpipe_handshake`. Only `info` is
 public; `err` holds the first fatal error. The other fields are private
 and may change.
 
@@ -110,10 +115,10 @@ and may change.
 pqpipe_trust *pqpipe_trust_new(int with_embedded);
 ```
 
-New trust store. With `with_embedded` non-zero it holds the four
-embedded roots ([list](trust-anchors.md)); otherwise it is empty.
-Returns NULL if out of memory. The embedded entries point at static data;
-no copy is made.
+New trust store. With `with_embedded` non-zero it holds the 22 embedded
+roots ([list](trust-anchors.md)); otherwise it is empty. Returns NULL
+if out of memory. The embedded entries point at static data; no copy is
+made.
 
 ### `pqpipe_trust_add_pem_file`
 
@@ -133,6 +138,19 @@ Returns the number added (> 0), or -1 with a NUL-terminated message in
 `err` (`cannot open CA file PATH` or `no usable certificates in CA file
 PATH`) if `err != NULL` and `err_size > 0`. The file is read one line
 and one certificate at a time.
+
+### `pqpipe_trust_add_system`
+
+```c
+int pqpipe_trust_add_system(pqpipe_trust *trust, char *err, size_t err_size);
+```
+
+Tries standard POSIX CA bundle paths (`/etc/ssl/cert.pem`,
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+`/etc/ssl/ca-bundle.pem`, `/usr/local/share/certs/ca-root-nss.crt`) and
+adds every usable certificate from the first bundle that loads. Returns
+the number added (> 0), or -1 with `cannot load system CA bundle` in
+`err` if none could be loaded.
 
 ### `pqpipe_trust_add_der`
 
@@ -171,6 +189,17 @@ int pqpipe_handshake(pqpipe_conn *c, const char *host, pqpipe_read_fn rd,
                      time_t now);
 ```
 
+Equivalent to `pqpipe_handshake_opts(c, host, rd, wr, io, trust, now, 0)`.
+
+### `pqpipe_handshake_opts`
+
+```c
+int pqpipe_handshake_opts(pqpipe_conn *c, const char *host, pqpipe_read_fn rd,
+                          pqpipe_write_fn wr, void *io,
+                          const pqpipe_trust *trust, time_t now,
+                          unsigned flags);
+```
+
 Clears `c` and runs the whole TLS 1.3 handshake.
 
 - `host`: server name for SNI and the certificate check, 1 to 253 bytes,
@@ -182,6 +211,9 @@ Clears `c` and runs the whole TLS 1.3 handshake.
   anchors (every chain fails).
 - `now`: current time in seconds since 1970, used for certificate
   validity. Usually `time(NULL)`. Negative values fail.
+- `flags`: bitmask of `PQPIPE_F_*` flags (`0` for default general-purpose
+  group fallback, or `PQPIPE_F_STRICT_GROUPS` for `X25519MLKEM768` and
+  `secp384r1` only). Unknown flag bits fail with `PQPIPE_E_PROTO`.
 
 Returns 0, or a `PQPIPE_E_*` code. On failure pqpipe sends the server a
 fatal alert where it helps (not for I/O errors or after a received
@@ -300,7 +332,26 @@ Name of a TLS alert description (`40` gives `"handshake_failure"`), or
 const char *pqpipe_group_name(unsigned group);
 ```
 
-`"X25519MLKEM768"`, `"secp384r1"` or `"unknown"`.
+`"X25519MLKEM768"`, `"secp384r1"`, `"x25519"`, `"secp256r1"` or
+`"unknown"`.
+
+### `pqpipe_cipher_name`
+
+```c
+const char *pqpipe_cipher_name(unsigned cipher);
+```
+
+`"TLS_CHACHA20_POLY1305_SHA256"`, `"TLS_AES_256_GCM_SHA384"`,
+`"TLS_AES_128_GCM_SHA256"` or `"unknown"`.
+
+### `pqpipe_sig_name`
+
+```c
+const char *pqpipe_sig_name(unsigned scheme);
+```
+
+`"ecdsa_secp256r1_sha256"`, `"ecdsa_secp384r1_sha384"`,
+`"rsa_pss_rsae_sha256"`, `"rsa_pss_rsae_sha384"` or `"unknown"`.
 
 ## Threads
 
@@ -327,7 +378,7 @@ write callback wait for writability itself, as `sock_wr` in
 
 | Item | Size |
 |---|---|
-| `pqpipe_conn` | 49,808 bytes (64-bit) |
+| `pqpipe_conn` | about 49 KB (64-bit) |
 | Trust store | one `malloc` for the store, an anchor array (16 entries, doubled when full), and copies of the DN and key of each added certificate |
 | PEM loading | one certificate's DER at a time (buffer starts at 2 KB) |
 | Handshake stack | about 24 KB |

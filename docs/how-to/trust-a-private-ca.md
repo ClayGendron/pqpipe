@@ -1,10 +1,11 @@
 # Trust a private CA or a corporate proxy
 
-pqpipe trusts [four public roots](../reference/trust-anchors.md). To
-reach a server whose certificate comes from another CA (your own CA, a
-company CA, a TLS-intercepting proxy, or a public root that is not
-embedded), give pqpipe that CA's certificate. The certificates you add
-**extend** the embedded roots; they do not replace them.
+pqpipe trusts [22 embedded public roots](../reference/trust-anchors.md)
+(plus the system CA bundle if you pass `-S`). To reach a server whose
+certificate comes from another CA (your own CA, a company CA, a
+TLS-intercepting proxy, or a public root that is not embedded), give
+pqpipe that CA's certificate. The certificates you add **extend** the
+embedded roots; they do not replace them.
 
 ## With a CA certificate you already have
 
@@ -65,8 +66,8 @@ pqpipe: closed by the server (close_notify)
 
 To try this out, or to run your own server for pqpipe, make a CA and a
 server certificate with OpenSSL 3.5 or later (for the server's
-X25519MLKEM768 support). pqpipe needs an **ECDSA** server key (P-256 or
-P-384) and the server name in subjectAltName.
+X25519MLKEM768 support). pqpipe accepts ECDSA (P-256 or P-384) or RSA
+(2048–4096 bit) server keys with the server name in subjectAltName.
 
 ```
 $ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
@@ -107,7 +108,8 @@ missing intermediates.
   breaks a [rule](../reference/certificates.md), often a missing
   basicConstraints on the CA, or a critical extension pqpipe does not
   know.
-- `server key is not ECDSA P-256/P-384`: the server has an RSA key; give
-  it an ECDSA certificate.
+- `unsupported server certificate key type`: the server uses an
+  unsupported leaf key type (such as Ed25519 or P-521); use ECDSA
+  P-256/P-384 or RSA 2048–4096.
 
 See [Troubleshooting](troubleshoot.md) for every message.

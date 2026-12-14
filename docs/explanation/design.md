@@ -31,35 +31,32 @@ is the `-v` line. That line is kept stable
 The library, `libpqpipe.a`, is for programs that cannot or would rather
 not run a second process. The command is built on the same code.
 
-## One of everything
+## Post-quantum first, general-purpose by default
 
-pqpipe offers exactly one version (TLS 1.3), one cipher suite
-(ChaCha20-Poly1305), one key share (X25519MLKEM768) with one fallback
-(secp384r1), and two server signature schemes (ECDSA P-256 and P-384).
+pqpipe offers only TLS 1.3 (no TLS 1.2 or legacy negotiation), sends an
+`X25519MLKEM768` key share in its initial ClientHello, and prefers
+ChaCha20-Poly1305. For broad interoperability with general HTTPS servers
+that have not yet adopted post-quantum key exchange, ChaCha20-Poly1305,
+or ECDSA certificates, it also supports:
 
-- Less code: no negotiation logic, no unused ciphers, no legacy
-  protocol paths. Most past TLS vulnerabilities lived in code like
-  that.
-- ChaCha20-Poly1305 is fast and constant-time in plain C on any CPU,
-  including a 2001 PowerPC without AES instructions. AES in portable C
-  is either slow or leaks timing.
-- Offering only the hybrid means a server either does post-quantum key
-  exchange or explicitly asks for P-384. There is no silent downgrade to
-  X25519 or P-256.
-
-The price is compatibility. Servers without ChaCha20-Poly1305, without
-either group, or with RSA certificates (which need RSA-PSS, not
-implemented) cannot be reached. For CodeOSX's one server that is fine;
-for general browsing it would not be.
+- **Fallback key exchange via HelloRetryRequest:** `secp384r1`,
+  `x25519`, and `secp256r1` (pass `-P` or `PQPIPE_F_STRICT_GROUPS` to
+  restrict fallback to `secp384r1` only).
+- **Cipher suites:** `TLS_CHACHA20_POLY1305_SHA256` (preferred first,
+  fast and constant-time on CPUs without AES instructions),
+  `TLS_AES_256_GCM_SHA384`, and `TLS_AES_128_GCM_SHA256` (via BearSSL's
+  constant-time bitsliced `aes_ct` and `ghash_ctmul32`).
+- **Server signatures:** ECDSA P-256/P-384 and RSA-PSS
+  (`rsa_pss_rsae_sha256` and `rsa_pss_rsae_sha384`).
 
 ## Borrowed cryptography, own protocol code
 
 pqpipe implements no cryptographic primitive itself.
 
-- **BearSSL 0.6** supplies ChaCha20, Poly1305, SHA-2, HMAC, X25519,
-  P-256/P-384, ECDSA and RSA verification. It is written in C89-friendly
-  C, constant-time by design, small, and runs on 32-bit big-endian
-  PowerPC.
+- **BearSSL 0.6** supplies ChaCha20, Poly1305, AES-CTR (`aes_ct`),
+  GHASH (`ctmul32`), GCM, SHA-2, HMAC, X25519, P-256/P-384, ECDSA and
+  RSA primitives. It is written in C89-friendly C, constant-time by
+  design, small, and runs on 32-bit big-endian PowerPC.
 - **mlkem-native** supplies ML-KEM-768. Parts of it are formally
   verified, it has a portable C backend, and it can be built with only
   the functions pqpipe needs (deterministic key generation and
@@ -68,11 +65,12 @@ pqpipe implements no cryptographic primitive itself.
 Both are vendored unmodified, so they can be compared with upstream at
 any time.
 
-pqpipe's own code, about 1,850 lines in `src/tls.c` and `src/x509.c`,
-does the framing, key schedule, handshake state machine and certificate
-checks. BearSSL has a TLS engine, but only up to TLS 1.2. Writing these
-parts was the price of TLS 1.3. It is also the
-main risk: see [What pqpipe protects against](threat-model.md).
+pqpipe's own code, about 2,000 lines in `src/tls.c` and `src/x509.c`,
+does the framing, key schedule, handshake state machine, RSA-PSS
+padding verification, and certificate checks. BearSSL has a TLS engine,
+but only up to TLS 1.2. Writing these parts was the price of TLS 1.3.
+It is also the main risk: see
+[What pqpipe protects against](threat-model.md).
 
 ## Size and C89
 
@@ -80,33 +78,31 @@ The binary must stay under 128 KiB, and the code must compile with GCC
 2.95 in C89 mode. Both come from CodeOSX's targets: early Mac OS X
 systems have little memory and disk, and their compilers predate C99.
 `make size` enforces the first; `make warn` (strict `-std=gnu89
--pedantic`) and CI enforce the second. With Apple clang and link-time
-optimisation, the command is about 79 KB today.
+-pedantic`) and CI enforce the second.
 
 The same goal explains other choices: `gethostbyname` by default (what
 Mac OS X 10.0 has), `select()` for the relay, `cp` and `chmod` instead
 of `install` in the Makefile, and no threads.
 
-## A small trust store
+## A compact trust store
 
-pqpipe embeds four root certificates, not a full bundle. A full bundle
-of well over a hundred roots would add tens of kilobytes, and would go
-stale on systems that are never updated. The four roots cover api.anthropic.com and a few
-large sites, and all have P-384 keys, valid until 2036 or later
-([list](../reference/trust-anchors.md)). Anything else is one `-c` or
-`PQPIPE_CA_FILE` away.
+pqpipe embeds 22 long-lived public root certificates (P-384 and
+RSA-2048/4096, valid through 2034–2046, no P-256 roots;
+[list](../reference/trust-anchors.md)), covering the major public CAs
+out of the box without shipping a 150+ root bundle. For sites chaining
+to other public CAs, `-S` loads the operating system's CA bundle; for
+private or corporate CAs, `-c` / `PQPIPE_CA_FILE` adds any PEM file.
 
-Certificates from `-c` add to the embedded roots rather than replace
-them, so that pointing pqpipe at a corporate CA does not break its
-connection to api.anthropic.com.
+Certificates from `-S` and `-c` add to the embedded roots rather than
+replace them, so pointing pqpipe at a corporate CA does not break
+connections to public endpoints.
 
 ## What was left out, and why
 
 | Feature | Why not |
 |---|---|
 | Session resumption, 0-RTT | Saves one round trip, adds state, replay risk and code. |
-| Client certificates | Not needed by CodeOSX. |
+| Client certificates | Not needed for a compact general-purpose client. |
 | Revocation (OCSP, CRL) | Needs a second network protocol, and soft-fail revocation checking gives little. |
-| RSA-PSS | Would allow RSA server certificates; adds code and is slow on old CPUs. A candidate if needed. |
+| Ed25519 / P-521 certificates | Rare on public HTTPS servers; keeps binary size under 128 KiB. |
 | IP address certificates | Rare for public servers. `-n` covers the common case. |
-| Timeouts in the command | The caller (CodeOSX) owns timeouts and kills pqpipe when it gives up. |

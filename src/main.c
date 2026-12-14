@@ -1,13 +1,14 @@
 /*
  * main.c - the pqpipe command
  *
- *   pqpipe [-v] [-c CAFILE] [-n NAME] host[:port]
+ *   pqpipe [-v] [-s] [-P] [-S] [-t SEC] [-c CAFILE] [-n NAME] host[:port]
  *   pqpipe -V | -h
  *
  * Connects to host:port (default 443), runs a TLS 1.3 handshake with
- * X25519MLKEM768 key exchange, then relays stdin to the server and the
- * server to stdout as plaintext, like `openssl s_client -quiet` or a
- * TLS netcat. Any program can spawn it as its TLS helper.
+ * X25519MLKEM768 key exchange (and classical fallback unless -P), then
+ * relays stdin to the server and the server to stdout as plaintext, like
+ * `openssl s_client -quiet` or a TLS netcat. Any program can spawn it as
+ * its TLS helper.
  *
  * End of stdin sends close_notify (TLS 1.3 half-close) and keeps reading
  * until the server closes. Exit status: 0 after the server's close_notify
@@ -57,13 +58,15 @@ static struct timeval g_deadline;
 
 static void usage(void)
 {
-    fputs("usage: pqpipe [-v] [-s] [-t SEC] [-c CAFILE] [-n NAME] host[:port]\n"
+    fputs("usage: pqpipe [-v] [-s] [-P] [-S] [-t SEC] [-c CAFILE] [-n NAME] host[:port]\n"
           "  Post-quantum TLS (TLS 1.3, X25519MLKEM768) to host:port (default 443);\n"
           "  relays stdin to the server and the server to stdout.\n"
           "  -v         print the negotiated group, cipher and chain to stderr\n"
           "  -s         require server close_notify even after stdin ends\n"
-          "  -t SEC     handshake and connect timeout in seconds (1 to 3600)\n", stderr);
-    fputs("  -c CAFILE  also trust the certificates in this PEM file\n"
+          "  -P         strict groups: only X25519MLKEM768 and secp384r1\n", stderr);
+    fputs("  -S         also trust the system CA bundle\n"
+          "  -t SEC     handshake and connect timeout in seconds (1 to 3600)\n"
+          "  -c CAFILE  also trust the certificates in this PEM file\n"
           "             (default: $PQPIPE_CA_FILE, if set)\n"
           "  -n NAME    server name for SNI and certificate check (default: host)\n"
           "  -V         print the version\n"
@@ -552,12 +555,15 @@ int main(int argc, char **argv)
     char err[300];
     pqpipe_trust *trust;
     pqpipe_info *in;
-    int verbose, strict_close, fd, r, i;
+    int verbose, strict_close, use_system_ca, fd, r, i;
+    unsigned hs_flags;
     long port, timeout;
     size_t hl;
 
     verbose = 0;
     strict_close = 0;
+    use_system_ca = 0;
+    hs_flags = 0u;
     timeout = 0;
     ca_file = getenv("PQPIPE_CA_FILE");
     name = NULL;
@@ -567,6 +573,10 @@ int main(int argc, char **argv)
             verbose = 1;
         } else if (strcmp(argv[i], "-s") == 0) {
             strict_close = 1;
+        } else if (strcmp(argv[i], "-P") == 0) {
+            hs_flags |= PQPIPE_F_STRICT_GROUPS;
+        } else if (strcmp(argv[i], "-S") == 0) {
+            use_system_ca = 1;
         } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
             timeout = parse_uint(argv[++i], 1, 3600);
             if (timeout < 0) {
@@ -641,6 +651,11 @@ int main(int argc, char **argv)
     if (trust == NULL) {
         return die(2, "out of memory", NULL);
     }
+    if (use_system_ca
+        && pqpipe_trust_add_system(trust, err, sizeof(err)) < 0) {
+        pqpipe_trust_free(trust);
+        return die(2, err, NULL);
+    }
     if (ca_file != NULL && ca_file[0] != '\0'
         && pqpipe_trust_add_pem_file(trust, ca_file, err, sizeof(err)) < 0) {
         pqpipe_trust_free(trust);
@@ -655,8 +670,8 @@ int main(int argc, char **argv)
         pqpipe_trust_free(trust);
         return 1;
     }
-    r = pqpipe_handshake(&g_conn, name, sock_rd, sock_wr, &fd, trust,
-                         time(NULL));
+    r = pqpipe_handshake_opts(&g_conn, name, sock_rd, sock_wr, &fd, trust,
+                              time(NULL), hs_flags);
     if (r != 0) {
         pqpipe_zero(&g_conn);
         close(fd);
@@ -668,14 +683,15 @@ int main(int argc, char **argv)
         in = &g_conn.info;
         fprintf(stderr, "%s: connected to %s:%s (%s), name %s\n", PROG, host,
                 g_port, addr, name);
-        fprintf(stderr, "%s: TLS 1.3, TLS_CHACHA20_POLY1305_SHA256, "
-                "group %s (0x%04x)\n", PROG, pqpipe_group_name(in->group),
+        fprintf(stderr, "%s: TLS 1.3, %s, group %s (0x%04x)\n", PROG,
+                pqpipe_cipher_name(in->cipher), pqpipe_group_name(in->group),
                 in->group);
         fprintf(stderr, "%s: chain: %u certificates sent, %u verified up to "
-                "anchor \"%s\"; leaf ECDSA P-%u, signature %s\n", PROG,
-                in->chain_len, in->path_len, in->anchor_cn, in->leaf_bits,
-                in->sig_scheme == 0x0503 ? "ecdsa_secp384r1_sha384"
-                                         : "ecdsa_secp256r1_sha256");
+                "anchor \"%s\"; leaf %s%u, signature %s\n", PROG,
+                in->chain_len, in->path_len, in->anchor_cn,
+                (in->sig_scheme == 0x0804 || in->sig_scheme == 0x0805)
+                ? "RSA " : "ECDSA P-",
+                in->leaf_bits, pqpipe_sig_name(in->sig_scheme));
     }
     r = relay(fd, verbose, strict_close);
     pqpipe_zero(&g_conn);

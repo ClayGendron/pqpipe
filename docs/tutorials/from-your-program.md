@@ -69,11 +69,11 @@ and last pqpipe's exit status 0, which means the session ended cleanly.
 
 ## 4. See a failure
 
-Now a server pqpipe cannot talk to:
+Now a server whose certificate fails verification:
 
 ```
-$ ./spawn ./pqpipe github.com
-spawn: pqpipe failed (exit 1): pqpipe: github.com:443: server sent fatal alert 40 (handshake_failure)
+$ ./spawn ./pqpipe expired.x2.test-certs.letsencrypt.org
+spawn: pqpipe failed (exit 1): pqpipe: expired.x2.test-certs.letsencrypt.org:443: certificate expired or not yet valid (check the system clock)
 ```
 
 The handshake line never came. spawn read pqpipe's error line instead,

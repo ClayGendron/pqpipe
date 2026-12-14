@@ -1,16 +1,17 @@
 /*
- * tls.c - purpose-built TLS 1.3 client (see pqpipe.h)
+ * tls.c - compact general-purpose TLS 1.3 client (see pqpipe.h)
  *
- * One version (TLS 1.3), one suite (TLS_CHACHA20_POLY1305_SHA256), and
- * post-quantum hybrid key exchange: X25519MLKEM768 (0x11EC) key share,
- * secp384r1 only if the server asks for it with a HelloRetryRequest.
- * Never P-256 or plain X25519 key exchange. Server signatures (and the
- * certificate chain) are classical: ECDSA P-256/P-384, RSA in the chain.
+ * TLS 1.3 with ChaCha20-Poly1305 (preferred), AES-256-GCM-SHA384 and
+ * AES-128-GCM-SHA256, and post-quantum hybrid key exchange:
+ * X25519MLKEM768 (0x11EC) key share in the initial ClientHello, with
+ * HelloRetryRequest fallback to secp384r1, x25519 or secp256r1 (or
+ * secp384r1 only with PQPIPE_F_STRICT_GROUPS). Server authentication
+ * supports ECDSA P-256/P-384 and RSA-PSS (SHA-256/SHA-384).
  *
- * Cryptographic primitives are BearSSL's (ChaCha20, Poly1305, SHA-2, HMAC,
- * X25519, P-384/P-256 i31, ECDSA, RSA) and mlkem-native's (ML-KEM-768);
- * this layer only does protocol framing, the key schedule and certificate
- * path logic (x509.c).
+ * Cryptographic primitives are BearSSL's (ChaCha20, Poly1305, AES-GCM,
+ * SHA-2, HMAC, X25519, P-384/P-256 i31, ECDSA, RSA) and mlkem-native's
+ * (ML-KEM-768); this layer only does protocol framing, the key schedule
+ * and certificate path logic (x509.c).
  *
  * C89. Compatible with Mac OS X 10.0+.
  */
@@ -39,16 +40,18 @@
 #define PQPIPE_X25519 br_ec_c25519_i31
 #endif
 
-#define HYB_CSHARE (MLKEM768_PK + 32)   /* ML-KEM ek || X25519 public */
-#define HYB_SSHARE (MLKEM768_CT + 32)   /* ML-KEM ct || X25519 public */
-#define P384_SHARE 97
+#define HYB_CSHARE   (MLKEM768_PK + 32) /* ML-KEM ek || X25519 public */
+#define HYB_SSHARE   (MLKEM768_CT + 32) /* ML-KEM ct || X25519 public */
+#define P384_SHARE   97
+#define P256_SHARE   65
+#define X25519_SHARE 32
 
 /* Random bytes drawn per handshake */
 #define R_CR     0                  /* client random */
 #define R_SID    32                 /* compat-mode session id */
 #define R_MLKEM  64                 /* keypair coins d || z */
-#define R_X25519 128
-#define R_P384   160
+#define R_X25519 128                /* X25519 scalar for CH1 hybrid */
+#define R_HRR    160                /* scalar for HRR fallback (up to 48 B) */
 #define R_LEN    208
 
 static const unsigned char NOCTX[1] = { 0 };
@@ -81,6 +84,11 @@ const char *pqp_test_verify_name = NULL;    /* SNI stays host */
 typedef struct {
     const unsigned char *p, *e;
 } cur_t;
+
+typedef struct {
+    br_sha256_context s256;
+    br_sha384_context s384;
+} th_t;
 
 void pqp_zero(void *p, size_t n)
 {
@@ -140,13 +148,48 @@ static int ct_eq(const unsigned char *a, const unsigned char *b, size_t n)
     return d == 0;
 }
 
-static void hmac256(unsigned char *out, const unsigned char *key, size_t klen,
-                    const unsigned char *data, size_t dlen)
+static void th_init(th_t *th)
+{
+    br_sha256_init(&th->s256);
+    br_sha384_init(&th->s384);
+}
+
+static void th_reset(th_t *th, int h384)
+{
+    if (h384) {
+        br_sha384_init(&th->s384);
+    } else {
+        br_sha256_init(&th->s256);
+    }
+}
+
+static void th_update(th_t *th, int h384, const void *data, size_t len)
+{
+    if (h384 <= 0) {
+        br_sha256_update(&th->s256, data, len);
+    }
+    if (h384 != 0) {
+        br_sha384_update(&th->s384, data, len);
+    }
+}
+
+static void th_out(const th_t *th, int h384, unsigned char *out)
+{
+    if (h384) {
+        br_sha384_out(&th->s384, out);
+    } else {
+        br_sha256_out(&th->s256, out);
+    }
+}
+
+static void hmac_h(int h384, unsigned char *out, const unsigned char *key,
+                   size_t klen, const unsigned char *data, size_t dlen)
 {
     br_hmac_key_context kc;
     br_hmac_context hc;
 
-    br_hmac_key_init(&kc, &br_sha256_vtable, key, klen);
+    br_hmac_key_init(&kc, h384 ? &br_sha384_vtable : &br_sha256_vtable,
+                     key, klen);
     br_hmac_init(&hc, &kc, 0);
     br_hmac_update(&hc, data, dlen);
     br_hmac_out(&hc, out);
@@ -262,6 +305,31 @@ static int write_all(pqpipe_conn *t, const unsigned char *p, size_t n)
     return 0;
 }
 
+static void aead_run(unsigned cipher, const unsigned char *key,
+                     const unsigned char *nonce, unsigned char *data,
+                     size_t len, const unsigned char *aad, size_t aad_len,
+                     unsigned char *tag, int encrypt)
+{
+    br_aes_ct_ctr_keys ak;
+    br_gcm_context gc;
+
+    if (cipher == PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256) {
+        br_poly1305_ctmul_run(key, nonce, data, len, aad, aad_len, tag,
+                              br_chacha20_ct_run, encrypt);
+        return;
+    }
+    br_aes_ct_ctr_init(&ak, key,
+                       cipher == PQPIPE_CIPHER_AES_128_GCM_SHA256 ? 16 : 32);
+    br_gcm_init(&gc, &ak.vtable, br_ghash_ctmul32);
+    br_gcm_reset(&gc, nonce, 12);
+    br_gcm_aad_inject(&gc, aad, aad_len);
+    br_gcm_flip(&gc);
+    br_gcm_run(&gc, encrypt, data, len);
+    br_gcm_get_tag(&gc, tag);
+    pqp_zero(&gc, sizeof(gc));
+    pqp_zero(&ak, sizeof(ak));
+}
+
 /* Seal out[5 .. 5 + out_len) as one record and send it. */
 static int seal(pqpipe_conn *t, int type)
 {
@@ -284,8 +352,8 @@ static int seal(pqpipe_conn *t, int type)
         put16(t->out + 3, (unsigned)(n + 16));
         seq_nonce(nonce, t->wiv, t->wseq);
         if (!FUZZING) {
-            br_poly1305_ctmul_run(t->wkey, nonce, p, n, t->out, 5, p + n,
-                                  br_chacha20_ct_run, 1);
+            aead_run(t->info.cipher, t->wkey, nonce, p, n, t->out, 5,
+                     p + n, 1);
         }
         pqp_zero(nonce, sizeof(nonce));
         seq_inc(t->wseq);
@@ -347,8 +415,7 @@ static int rec_next(pqpipe_conn *t, unsigned char **b, size_t *n)
         rl -= 16;
         seq_nonce(nonce, t->riv, t->rseq);
         if (!FUZZING) {
-            br_poly1305_ctmul_run(t->rkey, nonce, p, rl, t->in, 5, tag,
-                                  br_chacha20_ct_run, 0);
+            aead_run(t->info.cipher, t->rkey, nonce, p, rl, t->in, 5, tag, 0);
             r = ct_eq(tag, p + rl, 16);
             pqp_zero(nonce, sizeof(nonce));
             pqp_zero(tag, sizeof(tag));
@@ -498,14 +565,16 @@ static int fail(pqpipe_conn *t, int err)
 /* Key schedule                                                        */
 /* ------------------------------------------------------------------ */
 
-/* HKDF-Expand-Label(secret, label, ctx, outlen) for outlen <= 32. */
-static void expand(unsigned char *out, size_t outlen, const unsigned char *secret,
-                   const char *label, const unsigned char *ctx, size_t ctxlen)
+/* HKDF-Expand-Label(secret, label, ctx, outlen) for outlen <= hl. */
+static void expand(int h384, unsigned char *out, size_t outlen,
+                   const unsigned char *secret, const char *label,
+                   const unsigned char *ctx, size_t ctxlen)
 {
-    unsigned char info[2 + 1 + 6 + 12 + 1 + 32 + 1];
-    unsigned char t1[32];
-    size_t ll;
+    unsigned char info[2 + 1 + 6 + 12 + 1 + 48 + 1];
+    unsigned char t1[48];
+    size_t ll, hl;
 
+    hl = h384 ? 48 : 32;
     ll = strlen(label);
     info[0] = 0;
     info[1] = (unsigned char)outlen;
@@ -515,7 +584,7 @@ static void expand(unsigned char *out, size_t outlen, const unsigned char *secre
     info[9 + ll] = (unsigned char)ctxlen;
     memcpy(info + 10 + ll, ctx, ctxlen);
     info[10 + ll + ctxlen] = 1;
-    hmac256(t1, secret, 32, info, 11 + ll + ctxlen);
+    hmac_h(h384, t1, secret, hl, info, 11 + ll + ctxlen);
     memcpy(out, t1, outlen);
     pqp_zero(t1, sizeof(t1));
     pqp_zero(info, sizeof(info));
@@ -524,26 +593,26 @@ static void expand(unsigned char *out, size_t outlen, const unsigned char *secre
 /* Install traffic keys from secret for reading (w = 0) or writing (w = 1). */
 static void set_keys(pqpipe_conn *t, int w, const unsigned char *secret)
 {
+    int h384;
+    size_t hl, kl;
+
+    h384 = t->info.cipher == PQPIPE_CIPHER_AES_256_GCM_SHA384;
+    hl = h384 ? 48 : 32;
+    kl = t->info.cipher == PQPIPE_CIPHER_AES_128_GCM_SHA256 ? 16 : 32;
     if (w) {
-        memmove(t->wsec, secret, 32);
-        expand(t->wkey, 32, t->wsec, "key", NOCTX, 0);
-        expand(t->wiv, 12, t->wsec, "iv", NOCTX, 0);
+        memmove(t->wsec, secret, hl);
+        expand(h384, t->wkey, kl, t->wsec, "key", NOCTX, 0);
+        expand(h384, t->wiv, 12, t->wsec, "iv", NOCTX, 0);
         t->wseq[0] = t->wseq[1] = 0;
         t->wenc = 1;
     } else {
-        memmove(t->rsec, secret, 32);
-        expand(t->rkey, 32, t->rsec, "key", NOCTX, 0);
-        expand(t->riv, 12, t->rsec, "iv", NOCTX, 0);
+        memmove(t->rsec, secret, hl);
+        expand(h384, t->rkey, kl, t->rsec, "key", NOCTX, 0);
+        expand(h384, t->riv, 12, t->rsec, "iv", NOCTX, 0);
         t->rseq[0] = t->rseq[1] = 0;
         t->renc = 1;
     }
 }
-
-/* Derive-Secret(early secret, "derived", "") with no PSK: RFC 8448 value. */
-static const unsigned char DERIVED0[32] = {
-    0x6f,0x26,0x15,0xa1,0x08,0xc7,0x02,0xc5,0x67,0x8f,0x54,0xfc,0x9d,0xba,0xb6,0x97,
-    0x16,0xc0,0x76,0x18,0x9c,0x48,0x25,0x0c,0xeb,0xea,0xc3,0x57,0x6c,0x36,0x11,0xba
-};
 
 /* SHA-256("HelloRetryRequest"), the special ServerHello.random */
 static const unsigned char HRR_RANDOM[32] = {
@@ -565,6 +634,8 @@ static int do_certs(pqpipe_conn *t, cur_t *c, const char *host, time_t now,
     size_t lens[X509_MAX_CHAIN];
     const unsigned char *v;
     size_t nc, sent, path, anchor;
+    unsigned char b0;
+    unsigned msb;
     long l;
     int r;
 
@@ -617,20 +688,33 @@ static int do_certs(pqpipe_conn *t, cur_t *c, const char *host, time_t now,
         pqp_x509_dn_cn(tas[anchor].dn.data, tas[anchor].dn.len,
                        t->info.anchor_cn, sizeof(t->info.anchor_cn));
     }
-    /*
-     * The server signs with ECDSA (no RSA-PSS in BearSSL 0.6). Keep the
-     * key: hs[] is reused for the next message.
-     */
-    if (leaf->key_type != BR_KEYTYPE_EC) {
+    /* Keep the leaf public key: hs[] is reused for the next message. */
+    if (leaf->key_type == BR_KEYTYPE_EC) {
+        t->info.leaf_bits = leaf->key.ec.curve == BR_EC_secp384r1 ? 384 : 256;
+        memcpy(kbuf, leaf->key.ec.q, leaf->key.ec.qlen);
+        leaf->key.ec.q = kbuf;
+    } else if (leaf->key_type == BR_KEYTYPE_RSA) {
+        if (leaf->key.rsa.nlen > 512 || leaf->key.rsa.elen > 4) {
+            return PQPIPE_E_KEYTYPE;
+        }
+        b0 = leaf->key.rsa.n[0];
+        msb = 0;
+        while (b0 != 0) {
+            msb++;
+            b0 >>= 1;
+        }
+        t->info.leaf_bits = (unsigned)((leaf->key.rsa.nlen - 1) * 8 + msb);
+        memcpy(kbuf, leaf->key.rsa.n, leaf->key.rsa.nlen);
+        leaf->key.rsa.n = kbuf;
+        memcpy(kbuf + leaf->key.rsa.nlen, leaf->key.rsa.e, leaf->key.rsa.elen);
+        leaf->key.rsa.e = kbuf + leaf->key.rsa.nlen;
+    } else {
         return PQPIPE_E_KEYTYPE;
     }
-    t->info.leaf_bits = leaf->key.ec.curve == BR_EC_secp384r1 ? 384 : 256;
-    memcpy(kbuf, leaf->key.ec.q, leaf->key.ec.qlen);
-    leaf->key.ec.q = kbuf;
     return 0;
 }
 
-/* CertificateVerify: ecdsa_secp256r1_sha256 or ecdsa_secp384r1_sha384. */
+/* CertificateVerify: ECDSA P-256/P-384 or RSA-PSS (SHA-256/SHA-384). */
 static int check_sig(unsigned scheme, const br_x509_pkey *k,
                      const unsigned char *data, size_t dlen,
                      const unsigned char *sig, size_t slen)
@@ -639,24 +723,44 @@ static int check_sig(unsigned scheme, const br_x509_pkey *k,
     size_t hl;
     int h384;
 
-    h384 = scheme == 0x0503;
-    if ((scheme != 0x0403 && !h384)
-        || (k->key.ec.curve == BR_EC_secp384r1) != h384) {
-        return PQPIPE_E_ALGO;          /* TLS 1.3 ties the curve to the hash */
+    if (scheme == 0x0403 || scheme == 0x0503) {
+        h384 = scheme == 0x0503;
+        if (k->key_type != BR_KEYTYPE_EC
+            || (k->key.ec.curve == BR_EC_secp384r1) != h384) {
+            return PQPIPE_E_ALGO;      /* TLS 1.3 ties the curve to the hash */
+        }
+        hl = pqp_x509_hash(h384, data, dlen, hv);
+        return pqp_x509_ecdsa_vrfy(hv, hl, &k->key.ec, sig, slen)
+             ? 0 : PQPIPE_E_SIG;
     }
-    hl = pqp_x509_hash(h384, data, dlen, hv);
-    return pqp_x509_ecdsa_vrfy(hv, hl, &k->key.ec, sig, slen) ? 0 : PQPIPE_E_SIG;
+    if (scheme == 0x0804 || scheme == 0x0805) {
+        h384 = scheme == 0x0805;
+        if (k->key_type != BR_KEYTYPE_RSA) {
+            return PQPIPE_E_ALGO;
+        }
+        hl = pqp_x509_hash(h384, data, dlen, hv);
+        return pqp_x509_rsapss_vrfy(h384, hv, hl, &k->key.rsa, sig, slen)
+             ? 0 : PQPIPE_E_SIG;
+    }
+    return PQPIPE_E_ALGO;
 }
 
 /* ------------------------------------------------------------------ */
 /* Handshake                                                           */
 /* ------------------------------------------------------------------ */
 
-/* ClientHello extensions after server_name, before key_share / cookie. */
+static const unsigned char CH_GROUPS_ALL[] = {
+    0x00,0x0a, 0x00,0x0a, 0x00,0x08, 0x11,0xec, 0x00,0x18, 0x00,0x1d, 0x00,0x17
+};
+
+static const unsigned char CH_GROUPS_STRICT[] = {
+    0x00,0x0a, 0x00,0x06, 0x00,0x04, 0x11,0xec, 0x00,0x18
+};
+
+/* ClientHello extensions after supported_groups, before key_share / cookie. */
 static const unsigned char CH_EXT[] = {
-    0x00,0x0a, 0x00,0x06, 0x00,0x04, 0x11,0xec, 0x00,0x18,  /* groups */
-    0x00,0x0d, 0x00,0x0a, 0x00,0x08,                         /* sig algs */
-        0x04,0x03, 0x05,0x03, 0x04,0x01, 0x05,0x01,
+    0x00,0x0d, 0x00,0x0e, 0x00,0x0c,                         /* sig algs */
+        0x04,0x03, 0x05,0x03, 0x08,0x04, 0x08,0x05, 0x04,0x01, 0x05,0x01,
     0x00,0x2b, 0x00,0x03, 0x02, 0x03,0x04                    /* TLS 1.3 */
 };
 
@@ -665,8 +769,8 @@ static const unsigned char CH_EXT[] = {
  * body from a HelloRetryRequest) may be NULL. Returns the message length.
  */
 static size_t build_ch(pqpipe_conn *t, const unsigned char *rnd, const char *host,
-                       unsigned group, const unsigned char *share, size_t slen,
-                       const unsigned char *cookie, size_t clen)
+                       int strict, unsigned group, const unsigned char *share,
+                       size_t slen, const unsigned char *cookie, size_t clen)
 {
     unsigned char *m, *p, *x;
     size_t hl;
@@ -679,8 +783,10 @@ static size_t build_ch(pqpipe_conn *t, const unsigned char *rnd, const char *hos
     *p++ = 32;
     memcpy(p, rnd + R_SID, 32);
     p += 32;
-    p = put16(p, 2);
-    p = put16(p, 0x1303);                   /* TLS_CHACHA20_POLY1305_SHA256 */
+    p = put16(p, 6);
+    p = put16(p, PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256);
+    p = put16(p, PQPIPE_CIPHER_AES_256_GCM_SHA384);
+    p = put16(p, PQPIPE_CIPHER_AES_128_GCM_SHA256);
     *p++ = 1;
     *p++ = 0;
     x = p;
@@ -693,6 +799,13 @@ static size_t build_ch(pqpipe_conn *t, const unsigned char *rnd, const char *hos
     p = put16(p, (unsigned)hl);
     memcpy(p, host, hl);
     p += hl;
+    if (strict) {
+        memcpy(p, CH_GROUPS_STRICT, sizeof(CH_GROUPS_STRICT));
+        p += sizeof(CH_GROUPS_STRICT);
+    } else {
+        memcpy(p, CH_GROUPS_ALL, sizeof(CH_GROUPS_ALL));
+        p += sizeof(CH_GROUPS_ALL);
+    }
     memcpy(p, CH_EXT, sizeof(CH_EXT));
     p += sizeof(CH_EXT);
     p = put16(p, 51);                       /* key_share */
@@ -716,26 +829,27 @@ static size_t build_ch(pqpipe_conn *t, const unsigned char *rnd, const char *hos
     return t->out_len;
 }
 
-int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
-                     pqpipe_write_fn wr, void *io, const pqpipe_trust *trust,
-                     time_t now)
+int pqpipe_handshake_opts(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
+                          pqpipe_write_fn wr, void *io,
+                          const pqpipe_trust *trust, time_t now,
+                          unsigned flags)
 {
     unsigned char rnd[R_LEN];
     unsigned char dk[MLKEM768_SK];
     unsigned char share[HYB_CSHARE];
     unsigned char ss[64];
-    unsigned char hs_sec[32], c_hs[32], s_hs[32], ms[32], h[32], k[32];
-    unsigned char cv[64 + 34 + 32];
-    unsigned char kbuf[97];
-    br_sha256_context th;
+    unsigned char hs_sec[48], c_hs[48], s_hs[48], ms[48], h[48], k[48];
+    unsigned char cv[64 + 34 + 48];
+    unsigned char kbuf[516];
+    th_t th;
     br_x509_pkey leaf;
     unsigned char *m;
     const unsigned char *v, *peer, *cookie;
     cur_t c;
-    size_t n, sslen, plen, clen;
-    long l;
-    int r, ret, type, ver, hrr, sel;
-    unsigned group, ext_seen, ccs_zero, ccs_left;
+    size_t n, sslen, plen, clen, offered_slen, exp_plen, hl;
+    long l, cipher;
+    int r, ret, type, ver, hrr, sel, strict, h384;
+    unsigned group, offered_group, hrr_cipher, ext_seen, ccs_zero, ccs_left;
     const br_x509_trust_anchor *tas;
     const pqp_sha256 *pin_hashes;
     size_t ntas;
@@ -755,6 +869,9 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     t->rd = rd;
     t->wr = wr;
     t->io = io;
+    if ((flags & ~PQPIPE_F_STRICT_GROUPS) != 0) {
+        return fail(t, PQPIPE_E_PROTO);
+    }
     n = strlen(host);
     if (n == 0 || n > 253) {
         return fail(t, PQPIPE_E_PROTO);
@@ -772,6 +889,7 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     memset(k, 0, sizeof(k));
     memset(&th, 0, sizeof(th));
     ret = 0;
+    strict = (flags & PQPIPE_F_STRICT_GROUPS) != 0;
 
     if (get_random(rnd, sizeof(rnd)) != 0) {
         ret = fail(t, PQPIPE_E_RANDOM);
@@ -785,18 +903,23 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         ret = fail(t, PQPIPE_E_ALGO);
         goto out;
     }
-    br_sha256_init(&th);
-    n = build_ch(t, rnd, host, PQPIPE_GROUP_X25519MLKEM768, share, HYB_CSHARE,
+    offered_group = PQPIPE_GROUP_X25519MLKEM768;
+    offered_slen = HYB_CSHARE;
+    th_init(&th);
+    n = build_ch(t, rnd, host, strict, offered_group, share, offered_slen,
                  NULL, 0);
-    br_sha256_update(&th, t->out + 5, n);
+    th_update(&th, -1, t->out + 5, n);
     r = seal(t, CT_HS);
     if (r != 0) {
         ret = fail(t, r);
         goto out;
     }
 
-    /* ServerHello, or one HelloRetryRequest (only to secp384r1) */
+    /* ServerHello, or one HelloRetryRequest */
     hrr = 0;
+    hrr_cipher = 0;
+    h384 = 0;
+    hl = 32;
     ccs_zero = 0;
     ccs_left = MAX_HANDSHAKE_CCS;
     for (;;) {
@@ -819,9 +942,17 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         sel = memcmp(v, HRR_RANDOM, 32) == 0;
         l = get(&c, 1);
         v = take(&c, l);
+        cipher = get(&c, 2);
         if (v == NULL || l != 32 || memcmp(v, rnd + R_SID, 32) != 0
-            || get(&c, 2) != 0x1303 || get(&c, 1) != 0) {
+            || (cipher != PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256
+                && cipher != PQPIPE_CIPHER_AES_256_GCM_SHA384
+                && cipher != PQPIPE_CIPHER_AES_128_GCM_SHA256)
+            || get(&c, 1) != 0) {
             ret = fail(t, PQPIPE_E_ALGO);       /* includes any TLS 1.2 reply */
+            goto out;
+        }
+        if (hrr && (unsigned)cipher != hrr_cipher) {
+            ret = fail(t, PQPIPE_E_PROTO);      /* RFC 8446 4.1.4 */
             goto out;
         }
         if (get(&c, 2) != c.e - c.p) {
@@ -871,34 +1002,71 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
             ret = fail(t, PQPIPE_E_ALGO);
             goto out;
         }
+        h384 = (unsigned)cipher == PQPIPE_CIPHER_AES_256_GCM_SHA384;
+        hl = h384 ? 48 : 32;
         if (!sel) {
             break;
         }
-        if (hrr || group != PQPIPE_GROUP_SECP384R1) {
-            ret = fail(t, hrr ? PQPIPE_E_PROTO : PQPIPE_E_ALGO);
+        if (hrr) {
+            ret = fail(t, PQPIPE_E_PROTO);
             goto out;
         }
-        hrr = 1;
-        br_sha256_out(&th, h);              /* message_hash(ClientHello1) */
-        br_sha256_init(&th);
-        k[0] = 254;
-        k[1] = 0;
-        k[2] = 0;
-        k[3] = 32;
-        br_sha256_update(&th, k, 4);
-        br_sha256_update(&th, h, 32);
-        br_sha256_update(&th, t->hs, n);
-        rnd[R_P384] &= 0x7F;                /* as BearSSL: below the order */
-        rnd[R_P384 + 47] |= 0x01;
-        if (br_ec_prime_i31.mulgen(share, rnd + R_P384, 48, BR_EC_secp384r1)
-            != P384_SHARE) {
+        if (group == 0) {
+            if (cookie == NULL) {
+                ret = fail(t, PQPIPE_E_PROTO);  /* RFC 8446 4.1.4: no change */
+                goto out;
+            }
+            /* Cookie-only HRR: resend CH1's hybrid share with the cookie. */
+        } else if (group == offered_group) {
+            ret = fail(t, PQPIPE_E_PROTO);      /* RFC 8446 4.1.4: already sent */
+            goto out;
+        } else if (group == PQPIPE_GROUP_SECP384R1) {
+            rnd[R_HRR] &= 0x7F;                 /* as BearSSL: below the order */
+            rnd[R_HRR + 47] |= 0x01;
+            if (br_ec_prime_i31.mulgen(share, rnd + R_HRR, 48, BR_EC_secp384r1)
+                != P384_SHARE) {
+                ret = fail(t, PQPIPE_E_ALGO);
+                goto out;
+            }
+            offered_group = group;
+            offered_slen = P384_SHARE;
+        } else if (!strict && group == PQPIPE_GROUP_X25519) {
+            if (PQPIPE_X25519.mulgen(share, rnd + R_HRR, 32, BR_EC_curve25519)
+                != X25519_SHARE) {
+                ret = fail(t, PQPIPE_E_ALGO);
+                goto out;
+            }
+            offered_group = group;
+            offered_slen = X25519_SHARE;
+        } else if (!strict && group == PQPIPE_GROUP_SECP256R1) {
+            rnd[R_HRR] &= 0x7F;
+            rnd[R_HRR + 31] |= 0x01;
+            if (br_ec_prime_i31.mulgen(share, rnd + R_HRR, 32, BR_EC_secp256r1)
+                != P256_SHARE) {
+                ret = fail(t, PQPIPE_E_ALGO);
+                goto out;
+            }
+            offered_group = group;
+            offered_slen = P256_SHARE;
+        } else {
             ret = fail(t, PQPIPE_E_ALGO);
             goto out;
         }
+        hrr = 1;
+        hrr_cipher = (unsigned)cipher;
+        th_out(&th, h384, h);                   /* message_hash(ClientHello1) */
+        th_reset(&th, h384);
+        k[0] = 254;
+        k[1] = 0;
+        k[2] = 0;
+        k[3] = (unsigned char)hl;
+        th_update(&th, h384, k, 4);
+        th_update(&th, h384, h, hl);
+        th_update(&th, h384, t->hs, n);
         m = t->out + 5;
-        n = build_ch(t, rnd, host, PQPIPE_GROUP_SECP384R1, share, P384_SHARE,
+        n = build_ch(t, rnd, host, strict, offered_group, share, offered_slen,
                      cookie, clen);
-        br_sha256_update(&th, m, n);
+        th_update(&th, h384, m, n);
         hs_drop(t, hs_ready(t));
         if (t->hs_len != 0) {
             ret = fail(t, PQPIPE_E_PROTO);
@@ -910,21 +1078,17 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
             goto out;
         }
     }
-    if (peer == NULL
-        || group != (hrr ? PQPIPE_GROUP_SECP384R1 : PQPIPE_GROUP_X25519MLKEM768)
-        || plen != (hrr ? P384_SHARE : HYB_SSHARE)) {
+    exp_plen = offered_group == PQPIPE_GROUP_X25519MLKEM768 ? HYB_SSHARE
+             : offered_group == PQPIPE_GROUP_SECP384R1 ? P384_SHARE
+             : offered_group == PQPIPE_GROUP_X25519 ? X25519_SHARE
+             : P256_SHARE;
+    if (peer == NULL || group != offered_group || plen != exp_plen) {
         ret = fail(t, PQPIPE_E_ALGO);
         goto out;
     }
 
-    /* Shared secret: ML-KEM ss || X25519 ss, or the P-384 X coordinate */
-    if (hrr) {
-        memcpy(share, peer, P384_SHARE);
-        r = (int)br_ec_prime_i31.mul(share, P384_SHARE, rnd + R_P384, 48,
-                                     BR_EC_secp384r1);
-        memcpy(ss, share + 1, 48);
-        sslen = 48;
-    } else {
+    /* Shared secret for the negotiated group */
+    if (group == PQPIPE_GROUP_X25519MLKEM768) {
         r = pqpipe_mlkem768_dec(ss, peer, dk) == 0;
         memcpy(share, peer + MLKEM768_CT, 32);
         r &= (int)PQPIPE_X25519.mul(share, 32, rnd + R_X25519, 32,
@@ -933,13 +1097,33 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         memset(k, 0, 32);
         r &= !ct_eq(ss + 32, k, 32);        /* RFC 8446 7.4.2: not all-zero */
         sslen = 64;
+    } else if (group == PQPIPE_GROUP_SECP384R1) {
+        memcpy(share, peer, P384_SHARE);
+        r = (int)br_ec_prime_i31.mul(share, P384_SHARE, rnd + R_HRR, 48,
+                                     BR_EC_secp384r1);
+        memcpy(ss, share + 1, 48);
+        sslen = 48;
+    } else if (group == PQPIPE_GROUP_X25519) {
+        memcpy(share, peer, X25519_SHARE);
+        r = (int)PQPIPE_X25519.mul(share, X25519_SHARE, rnd + R_HRR, 32,
+                                   BR_EC_curve25519);
+        memcpy(ss, share, 32);
+        memset(k, 0, 32);
+        r &= !ct_eq(ss, k, 32);             /* RFC 8446 7.4.2: not all-zero */
+        sslen = 32;
+    } else {
+        memcpy(share, peer, P256_SHARE);
+        r = (int)br_ec_prime_i31.mul(share, P256_SHARE, rnd + R_HRR, 32,
+                                     BR_EC_secp256r1);
+        memcpy(ss, share + 1, 32);
+        sslen = 32;
     }
     t->info.group = group;
-    t->info.cipher = PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256;
+    t->info.cipher = (unsigned)cipher;
     pqp_zero(dk, sizeof(dk));
     pqp_zero(share, sizeof(share));
     pqp_zero(rnd + R_MLKEM, sizeof(rnd) - R_MLKEM);
-    br_sha256_update(&th, t->hs, n);
+    th_update(&th, h384, t->hs, n);
     hs_drop(t, n);
     if (t->hs_len != 0) {
         ret = fail(t, PQPIPE_E_PROTO);      /* must end with the record */
@@ -950,21 +1134,20 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         goto out;
     }
 
-    /* Handshake key schedule */
-    hmac256(hs_sec, DERIVED0, 32, ss, sslen);
+    /* Handshake key schedule (RFC 8446 7.1) */
+    memset(h, 0, hl);
+    hmac_h(h384, k, h, hl, h, hl);          /* early secret */
+    pqp_x509_hash(h384, NOCTX, 0, h);       /* Hash("") */
+    expand(h384, k, hl, k, "derived", h, hl);
+    hmac_h(h384, hs_sec, k, hl, ss, sslen); /* handshake secret */
     pqp_zero(ss, sizeof(ss));
-    br_sha256_out(&th, h);
-    expand(c_hs, 32, hs_sec, "c hs traffic", h, 32);
-    expand(s_hs, 32, hs_sec, "s hs traffic", h, 32);
-    {
-        br_sha256_context e;
-
-        br_sha256_init(&e);
-        br_sha256_out(&e, h);               /* Hash("") */
-    }
-    expand(k, 32, hs_sec, "derived", h, 32);
-    memset(h, 0, sizeof(h));
-    hmac256(ms, k, 32, h, 32);              /* master secret */
+    th_out(&th, h384, h);
+    expand(h384, c_hs, hl, hs_sec, "c hs traffic", h, hl);
+    expand(h384, s_hs, hl, hs_sec, "s hs traffic", h, hl);
+    pqp_x509_hash(h384, NOCTX, 0, h);       /* Hash("") */
+    expand(h384, k, hl, hs_sec, "derived", h, hl);
+    memset(h, 0, hl);
+    hmac_h(h384, ms, k, hl, h, hl);         /* master secret */
     set_keys(t, 0, s_hs);
 
     /* EncryptedExtensions: only acknowledgements of what we sent */
@@ -998,7 +1181,7 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
             goto out;
         }
     }
-    br_sha256_update(&th, t->hs, n);
+    th_update(&th, h384, t->hs, n);
     hs_drop(t, n);
 
     /* Certificate (a CertificateRequest is refused: no client auth) */
@@ -1018,7 +1201,7 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         ret = fail(t, r);
         goto out;
     }
-    br_sha256_update(&th, t->hs, n);
+    th_update(&th, h384, t->hs, n);
     hs_drop(t, n);
 
     /* CertificateVerify over the transcript so far */
@@ -1039,16 +1222,16 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     memset(cv, 0x20, 64);
     memcpy(cv + 64, "TLS 1.3, server CertificateVerify", 34);
     if (FAULT(2)) {
-        br_sha256_update(&th, "x", 1);
+        th_update(&th, h384, "x", 1);
     }
-    br_sha256_out(&th, cv + 98);
+    th_out(&th, h384, cv + 98);
     t->info.sig_scheme = (unsigned)l;
-    r = check_sig((unsigned)l, &leaf, cv, sizeof(cv), v, (size_t)r);
+    r = check_sig((unsigned)l, &leaf, cv, 98 + hl, v, (size_t)r);
     if (r != 0 && !FUZZING) {
         ret = fail(t, r);
         goto out;
     }
-    br_sha256_update(&th, t->hs, n);
+    th_update(&th, h384, t->hs, n);
     hs_drop(t, n);
 
     /* Server Finished */
@@ -1058,22 +1241,22 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         goto out;
     }
     if (FAULT(1)) {
-        br_sha256_update(&th, "x", 1);
+        th_update(&th, h384, "x", 1);
     }
-    br_sha256_out(&th, h);
-    expand(k, 32, s_hs, "finished", NOCTX, 0);
-    hmac256(k, k, 32, h, 32);
-    if (n != 36 || (!ct_eq(k, t->hs + 4, 32) && !FUZZING)) {
+    th_out(&th, h384, h);
+    expand(h384, k, hl, s_hs, "finished", NOCTX, 0);
+    hmac_h(h384, k, k, hl, h, hl);
+    if (n != 4 + hl || (!ct_eq(k, t->hs + 4, hl) && !FUZZING)) {
         ret = fail(t, PQPIPE_E_FINISHED);
         goto out;
     }
-    br_sha256_update(&th, t->hs, n);
+    th_update(&th, h384, t->hs, n);
     hs_drop(t, n);
     if (t->hs_len != 0) {
         ret = fail(t, PQPIPE_E_PROTO);      /* key change at record end */
         goto out;
     }
-    br_sha256_out(&th, h);
+    th_out(&th, h384, h);
 
     /* Dummy ChangeCipherSpec (compat mode), then client Finished */
     m = t->out + 5;
@@ -1085,13 +1268,13 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
         goto out;
     }
     set_keys(t, 1, c_hs);
-    expand(k, 32, c_hs, "finished", NOCTX, 0);
+    expand(h384, k, hl, c_hs, "finished", NOCTX, 0);
     m[0] = 20;
     m[1] = 0;
     m[2] = 0;
-    m[3] = 32;
-    hmac256(m + 4, k, 32, h, 32);
-    t->out_len = 36;
+    m[3] = (unsigned char)hl;
+    hmac_h(h384, m + 4, k, hl, h, hl);
+    t->out_len = 4 + hl;
     r = seal(t, CT_HS);
     if (r != 0) {
         ret = fail(t, r);
@@ -1099,9 +1282,9 @@ int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
     }
 
     /* Application traffic keys */
-    expand(k, 32, ms, "c ap traffic", h, 32);
+    expand(h384, k, hl, ms, "c ap traffic", h, hl);
     set_keys(t, 1, k);
-    expand(k, 32, ms, "s ap traffic", h, 32);
+    expand(h384, k, hl, ms, "s ap traffic", h, hl);
     set_keys(t, 0, k);
     t->state = 1;
 
@@ -1120,12 +1303,21 @@ out:
     return ret;
 }
 
+int pqpipe_handshake(pqpipe_conn *t, const char *host, pqpipe_read_fn rd,
+                     pqpipe_write_fn wr, void *io, const pqpipe_trust *trust,
+                     time_t now)
+{
+    return pqpipe_handshake_opts(t, host, rd, wr, io, trust, now, 0u);
+}
+
 /* Post-handshake messages: NewSessionTicket (ignored), KeyUpdate. */
 static int post_hs(pqpipe_conn *t, const unsigned char *b, size_t bn)
 {
-    size_t n;
-    int r, req, msgs;
+    size_t n, hl;
+    int r, req, msgs, h384;
 
+    h384 = t->info.cipher == PQPIPE_CIPHER_AES_256_GCM_SHA384;
+    hl = h384 ? 48 : 32;
     msgs = 0;
     r = hs_add(t, b, bn);
     while (r == 0 && (n = hs_ready(t)) > 0) {
@@ -1138,7 +1330,7 @@ static int post_hs(pqpipe_conn *t, const unsigned char *b, size_t bn)
             if (t->hs_len != 0) {
                 return PQPIPE_E_PROTO;
             }
-            expand(t->rsec, 32, t->rsec, "traffic upd", NOCTX, 0);
+            expand(h384, t->rsec, hl, t->rsec, "traffic upd", NOCTX, 0);
             set_keys(t, 0, t->rsec);
             if (req && !t->wclosed) {
                 r = pqpipe_flush(t);
@@ -1147,7 +1339,8 @@ static int post_hs(pqpipe_conn *t, const unsigned char *b, size_t bn)
                     t->out_len = 5;
                     r = seal(t, CT_HS);
                     if (r == 0) {
-                        expand(t->wsec, 32, t->wsec, "traffic upd", NOCTX, 0);
+                        expand(h384, t->wsec, hl, t->wsec, "traffic upd",
+                               NOCTX, 0);
                         set_keys(t, 1, t->wsec);
                     }
                 }
@@ -1347,7 +1540,7 @@ const char *pqpipe_strerror(int err)
     case PQPIPE_E_FINISHED:     return "server Finished verification failed";
     case PQPIPE_E_RANDOM:       return "cannot read /dev/urandom";
     case PQPIPE_E_WANT:         return "no data available yet";
-    case PQPIPE_E_KEYTYPE:      return "server key is not ECDSA P-256/P-384 (RSA server keys need RSA-PSS, unsupported)";
+    case PQPIPE_E_KEYTYPE:      return "unsupported server certificate key type";
     case PQPIPE_E_X509_BAD:     return "certificate rejected (malformed, unsupported or constraint violated)";
     case PQPIPE_E_X509_EXPIRED: return "certificate expired or not yet valid (check the system clock)";
     case PQPIPE_E_X509_UNTRUSTED: return "certificate not trusted (no path to a trust anchor)";
@@ -1389,6 +1582,36 @@ const char *pqpipe_alert_name(int desc)
 
 const char *pqpipe_group_name(unsigned group)
 {
-    return group == PQPIPE_GROUP_X25519MLKEM768 ? "X25519MLKEM768"
-         : group == PQPIPE_GROUP_SECP384R1 ? "secp384r1" : "unknown";
+    switch (group) {
+    case PQPIPE_GROUP_X25519MLKEM768: return "X25519MLKEM768";
+    case PQPIPE_GROUP_SECP384R1:      return "secp384r1";
+    case PQPIPE_GROUP_X25519:         return "x25519";
+    case PQPIPE_GROUP_SECP256R1:      return "secp256r1";
+    default:                          return "unknown";
+    }
+}
+
+const char *pqpipe_cipher_name(unsigned cipher)
+{
+    switch (cipher) {
+    case PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256:
+        return "TLS_CHACHA20_POLY1305_SHA256";
+    case PQPIPE_CIPHER_AES_256_GCM_SHA384:
+        return "TLS_AES_256_GCM_SHA384";
+    case PQPIPE_CIPHER_AES_128_GCM_SHA256:
+        return "TLS_AES_128_GCM_SHA256";
+    default:
+        return "unknown";
+    }
+}
+
+const char *pqpipe_sig_name(unsigned scheme)
+{
+    switch (scheme) {
+    case 0x0403: return "ecdsa_secp256r1_sha256";
+    case 0x0503: return "ecdsa_secp384r1_sha384";
+    case 0x0804: return "rsa_pss_rsae_sha256";
+    case 0x0805: return "rsa_pss_rsae_sha384";
+    default:     return "unknown";
+    }
 }

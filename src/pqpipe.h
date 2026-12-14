@@ -1,22 +1,22 @@
 /*
  * pqpipe.h - small TLS 1.3 client with post-quantum hybrid key exchange
  *
- * One protocol version (TLS 1.3), one cipher suite
- * (TLS_CHACHA20_POLY1305_SHA256) and hybrid post-quantum key exchange:
- * the ClientHello carries one X25519MLKEM768 (0x11EC) key share; secp384r1
- * is used only if the server asks for it with a HelloRetryRequest. P-256
- * and plain X25519 key exchange are never offered.
+ * TLS 1.3 with ChaCha20-Poly1305 (preferred), AES-256-GCM-SHA384 and
+ * AES-128-GCM-SHA256, and hybrid post-quantum key exchange: the initial
+ * ClientHello sends an X25519MLKEM768 (0x11EC) key share, falling back
+ * via HelloRetryRequest to secp384r1, x25519 or secp256r1 (or secp384r1
+ * only with PQPIPE_F_STRICT_GROUPS).
  *
- * Authentication stays classical: the server's CertificateVerify must be
- * ECDSA P-256/SHA-256 or P-384/SHA-384, and the chain may use ECDSA
- * P-256/P-384 and RSA PKCS#1 v1.5 (SHA-256/384) signatures.
+ * Authentication supports ECDSA P-256/SHA-256, ECDSA P-384/SHA-384, and
+ * RSA-PSS (SHA-256/SHA-384) for the server's CertificateVerify, and
+ * ECDSA P-256/P-384 and RSA PKCS#1 v1.5 (SHA-256/384) in the chain.
  *
  * No resumption, no 0-RTT, no client certificates, no ALPN.
  *
  * Usage:
  *   1. pqpipe_trust_new(1) for the embedded roots, optionally
- *      pqpipe_trust_add_pem_file() for more.
- *   2. Zero a pqpipe_conn (about 49 KB: make it static or heap-allocated),
+ *      pqpipe_trust_add_pem_file() or pqpipe_trust_add_system() for more.
+ *   2. Allocate a pqpipe_conn (about 49 KB: make it static or heap-allocated),
  *      connect a socket, call pqpipe_handshake() with read/write callbacks.
  *   3. pqpipe_write() + pqpipe_flush(), pqpipe_read(), pqpipe_close_notify().
  *
@@ -49,7 +49,7 @@ extern "C" {
 #define PQPIPE_E_FINISHED   (-7)      /* server Finished (transcript) mismatch */
 #define PQPIPE_E_RANDOM     (-8)      /* no /dev/urandom */
 #define PQPIPE_E_WANT       (-9)      /* non-blocking read: no data yet */
-#define PQPIPE_E_KEYTYPE    (-10)     /* server key is not ECDSA P-256/P-384 */
+#define PQPIPE_E_KEYTYPE    (-10)     /* unsupported server certificate key */
 #define PQPIPE_E_X509       (-16)     /* base of the certificate errors: */
 #define PQPIPE_E_X509_BAD       (-17) /* malformed, unsupported, constraint */
 #define PQPIPE_E_X509_EXPIRED   (-18) /* outside a validity period */
@@ -59,7 +59,15 @@ extern "C" {
 
 #define PQPIPE_GROUP_X25519MLKEM768 0x11EC
 #define PQPIPE_GROUP_SECP384R1      0x0018
+#define PQPIPE_GROUP_X25519         0x001D
+#define PQPIPE_GROUP_SECP256R1      0x0017
+
+#define PQPIPE_CIPHER_AES_128_GCM_SHA256       0x1301
+#define PQPIPE_CIPHER_AES_256_GCM_SHA384       0x1302
 #define PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256 0x1303
+
+/* Handshake flags for pqpipe_handshake_opts(). */
+#define PQPIPE_F_STRICT_GROUPS  1u      /* X25519MLKEM768 and secp384r1 only */
 
 /*
  * I/O callbacks. Return the number of bytes transferred (> 0), 0 at end of
@@ -86,16 +94,16 @@ typedef struct pqpipe_trust pqpipe_trust;
  */
 typedef struct {
     unsigned group;         /* key exchange group (PQPIPE_GROUP_*) */
-    unsigned cipher;        /* always PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256 */
-    unsigned sig_scheme;    /* CertificateVerify scheme: 0x0403 or 0x0503 */
-    unsigned leaf_bits;     /* leaf key curve size: 256 or 384 */
+    unsigned cipher;        /* cipher suite (PQPIPE_CIPHER_*) */
+    unsigned sig_scheme;    /* CertificateVerify scheme (0x0403/0503/0804/0805) */
+    unsigned leaf_bits;     /* leaf key size in bits (256, 384, or 2048..4096) */
     unsigned chain_len;     /* certificates the server sent */
     unsigned path_len;      /* of those, used up to the trust anchor */
     char anchor_cn[64];     /* trust anchor's common name ("" if none) */
 } pqpipe_info;
 
 /*
- * One connection. Zero it before pqpipe_handshake(); every field except
+ * One connection. Cleared by pqpipe_handshake(); every field except
  * info is private.
  */
 typedef struct {
@@ -107,7 +115,7 @@ typedef struct {
     int wclosed;                    /* our close_notify has been sent */
     pqpipe_info info;
     unsigned char rkey[32], riv[12], wkey[32], wiv[12];
-    unsigned char rsec[32], wsec[32];   /* traffic secrets (KeyUpdate) */
+    unsigned char rsec[48], wsec[48];   /* traffic secrets (KeyUpdate) */
     unsigned long rseq[2], wseq[2];     /* 64-bit sequence numbers, 2 x 32 */
     int renc, wenc;
     unsigned ctrl_recs;             /* consecutive non-data records */
@@ -142,6 +150,13 @@ pqpipe_trust *pqpipe_trust_new(int with_embedded);
 int pqpipe_trust_add_pem_file(pqpipe_trust *trust, const char *path,
                               char *err, size_t err_size);
 
+/*
+ * Add every usable certificate from the operating system's CA bundle
+ * (trying standard POSIX paths). Returns the number added (> 0), or -1
+ * with a message in err if no usable system CA bundle was found.
+ */
+int pqpipe_trust_add_system(pqpipe_trust *trust, char *err, size_t err_size);
+
 /* Add one DER certificate. 0 or -1. */
 int pqpipe_trust_add_der(pqpipe_trust *trust, const unsigned char *der,
                          size_t len);
@@ -162,6 +177,12 @@ void pqpipe_trust_free(pqpipe_trust *trust);
 int pqpipe_handshake(pqpipe_conn *c, const char *host, pqpipe_read_fn rd,
                      pqpipe_write_fn wr, void *io, const pqpipe_trust *trust,
                      time_t now);
+
+/* Same as pqpipe_handshake() with a bitmask of PQPIPE_F_* flags. */
+int pqpipe_handshake_opts(pqpipe_conn *c, const char *host, pqpipe_read_fn rd,
+                          pqpipe_write_fn wr, void *io,
+                          const pqpipe_trust *trust, time_t now,
+                          unsigned flags);
 
 /* Buffered write; full 16 KB records are sent at once. 0 or PQPIPE_E_*. */
 int pqpipe_write(pqpipe_conn *c, const void *data, size_t len);
@@ -196,8 +217,14 @@ const char *pqpipe_strerror(int err);
 /* Name of a TLS alert description ("handshake_failure"), or "unknown". */
 const char *pqpipe_alert_name(int desc);
 
-/* "X25519MLKEM768", "secp384r1" or "unknown". */
+/* Key exchange group name ("X25519MLKEM768", "secp384r1", ...), or "unknown". */
 const char *pqpipe_group_name(unsigned group);
+
+/* Cipher suite name ("TLS_CHACHA20_POLY1305_SHA256", ...), or "unknown". */
+const char *pqpipe_cipher_name(unsigned cipher);
+
+/* CertificateVerify signature scheme name, or "unknown". */
+const char *pqpipe_sig_name(unsigned scheme);
 
 #ifdef __cplusplus
 }

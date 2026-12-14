@@ -64,6 +64,14 @@ or control characters.
 
 pqpipe could not allocate its trust store. Free memory and try again.
 
+### `cannot load system CA bundle`
+
+`-S` was given, but pqpipe could not find a readable PEM bundle at any
+of the standard POSIX locations (`/etc/ssl/cert.pem`,
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+`/etc/ssl/ca-bundle.pem`, `/usr/local/share/certs/ca-root-nss.crt`).
+Pass the bundle explicitly with `-c` instead.
+
 ### `cannot open CA file PATH`
 
 The file given with `-c`, or in `PQPIPE_CA_FILE`, does not exist or
@@ -144,52 +152,37 @@ full). If the reader of stdout simply went away (`| head`), pqpipe exits
 
 ### `server sent fatal alert N (NAME)`
 
-The server refused the connection. The most common case:
+The server refused the connection. Common cases:
 
-```
-$ pqpipe github.com
-pqpipe: github.com:443: server sent fatal alert 40 (handshake_failure)
-```
-
-`40 (handshake_failure)` almost always means the server has no
-parameter in common with pqpipe: it supports neither X25519MLKEM768 nor
-secp384r1, or not TLS_CHACHA20_POLY1305_SHA256, or its certificate has
-an RSA key. `70 (protocol_version)` means it does not support TLS 1.3.
-pqpipe cannot connect to such servers; this is by design. See
-[Check that a server supports post-quantum TLS](check-post-quantum.md).
-
-Other alerts (`42 bad_certificate`, `112 unrecognized_name`, ...)
-usually mean the server name is wrong: try `-n` with the name the
-server expects.
+- `40 (handshake_failure)`: the server has no parameter in common with
+  pqpipe (for example, `-P` was passed and the server supports neither
+  X25519MLKEM768 nor secp384r1, or the server requires an unsupported
+  signature scheme such as Ed25519 or P-521). See
+  [Check that a server supports post-quantum TLS](check-post-quantum.md).
+- `70 (protocol_version)`: the server does not support TLS 1.3. pqpipe
+  refuses TLS 1.2 and earlier by design.
+- Other alerts (`42 bad_certificate`, `112 unrecognized_name`, ...):
+  usually mean the server name is wrong; try `-n` with the name the
+  server expects.
 
 ### `no common parameters (protocol version, cipher suite or key exchange group)`
 
-The server answered with something pqpipe did not offer: TLS 1.2, a
-different cipher suite or group, or a HelloRetryRequest that asks for a
-group other than secp384r1. As for alert 40, the server cannot do what
-pqpipe requires.
+The server answered with something pqpipe did not offer: TLS 1.2, an
+unsupported cipher suite or group, or a HelloRetryRequest asking for an
+unoffered group (such as `x25519` or `secp256r1` when `-P` is active).
 
-### `server key is not ECDSA P-256/P-384 (RSA server keys need RSA-PSS, unsupported)`
+### `unsupported server certificate key type`
 
-The server's certificate has an RSA key. TLS 1.3 needs RSA-PSS
-signatures for that, and pqpipe has none. Use a server with an ECDSA
-certificate. Many such servers send an alert or an unparseable reply
-first, so you may see `alert 40` or `protocol error` instead.
+The server's leaf certificate uses a key type pqpipe does not support
+for TLS 1.3 `CertificateVerify` (pqpipe supports ECDSA P-256, ECDSA
+P-384, and RSA 2048–4096 bit keys).
 
 ### `protocol error (malformed or unexpected message)`
 
 The server sent something pqpipe does not accept: a malformed message,
 a CertificateRequest (client certificates are not supported), an
-extension pqpipe did not ask for, or not TLS at all. Some servers with
-RSA certificates answer this way when the client offers no RSA-PSS:
-
-```
-$ pqpipe www.mozilla.org
-pqpipe: www.mozilla.org:443: protocol error (malformed or unexpected message)
-```
-
-If you control the server, check its log. Also check that the port
-really speaks TLS.
+extension pqpipe did not ask for, or not TLS at all. If you control the
+server, check its log. Also check that the port really speaks TLS.
 
 ### `record authentication failed`
 
@@ -229,8 +222,8 @@ pqpipe: expired.x2.test-certs.letsencrypt.org:443: certificate expired or not ye
 ### `certificate not trusted (no path to a trust anchor)`
 
 The server's chain does not lead to one of the
-[four embedded roots](../reference/trust-anchors.md) or to a
-certificate you gave with `-c`.
+[embedded roots](../reference/trust-anchors.md), the system CA bundle
+(if `-S` was passed), or a certificate you gave with `-c`.
 
 ```
 $ pqpipe valid.ye.test-certs.letsencrypt.org
@@ -239,7 +232,8 @@ pqpipe: valid.ye.test-certs.letsencrypt.org:443: certificate not trusted (no pat
 
 Causes:
 
-- The site uses another root. Add that root with `-c`; see
+- The site uses another root. Try `-S` (to include the system CA bundle)
+  or add that root with `-c`; see
   [Trust a private CA](trust-a-private-ca.md).
 - A TLS-intercepting proxy or antivirus replaces certificates. Add the
   proxy's CA certificate with `-c`.
@@ -258,5 +252,6 @@ the name, or pass the right one with `-n`.
 A certificate broke one of [the rules](../reference/certificates.md):
 for example a CA without basicConstraints, a leaf without serverAuth in
 extKeyUsage, an unknown critical extension (nameConstraints included),
-or an unsupported signature algorithm (RSA-PSS, Ed25519, P-521). If you
-run the CA, reissue the certificate within those rules.
+or an unsupported X.509 certificate signature algorithm (such as
+Ed25519 or P-521). If you run the CA, reissue the certificate within
+those rules.

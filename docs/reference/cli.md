@@ -7,7 +7,7 @@ its standard output. Source: `src/main.c`.
 ## Synopsis
 
 ```
-pqpipe [-v] [-s] [-t SEC] [-c CAFILE] [-n NAME] host[:port]
+pqpipe [-v] [-s] [-P] [-S] [-t SEC] [-c CAFILE] [-n NAME] host[:port]
 pqpipe -V
 pqpipe -h
 ```
@@ -16,11 +16,13 @@ The output of `pqpipe -h` (checked by `make test`):
 
 <!-- usage -->
 ```
-usage: pqpipe [-v] [-s] [-t SEC] [-c CAFILE] [-n NAME] host[:port]
+usage: pqpipe [-v] [-s] [-P] [-S] [-t SEC] [-c CAFILE] [-n NAME] host[:port]
   Post-quantum TLS (TLS 1.3, X25519MLKEM768) to host:port (default 443);
   relays stdin to the server and the server to stdout.
   -v         print the negotiated group, cipher and chain to stderr
   -s         require server close_notify even after stdin ends
+  -P         strict groups: only X25519MLKEM768 and secp384r1
+  -S         also trust the system CA bundle
   -t SEC     handshake and connect timeout in seconds (1 to 3600)
   -c CAFILE  also trust the certificates in this PEM file
              (default: $PQPIPE_CA_FILE, if set)
@@ -51,8 +53,10 @@ There is no `--`.
 |---|---|
 | `-v` | After the handshake, print three lines about the connection to stderr, and one line when the connection ends. See [Verbose output](#verbose-output). |
 | `-s` | Strict close: require the server's authenticated `close_notify` alert even after stdin ends and pqpipe has sent its own `close_notify`. A plain TCP close fails with exit status 1. |
+| `-P` | Strict key exchange groups: only offer `X25519MLKEM768` and `secp384r1` (no `x25519` or `secp256r1` fallback). |
+| `-S` | Also load the operating system's CA bundle (trying standard POSIX paths) and add its certificates to the trust store. |
 | `-t SEC` | Overall timeout in seconds (1 to 3600) covering TCP connect and the TLS handshake, cleared once the handshake completes. |
-| `-c CAFILE` | Read the PEM file `CAFILE` and **add** its certificates to the four embedded trust anchors. A CA certificate (basicConstraints cA true) becomes a trust anchor. A non-CA certificate is trusted directly as a pinned leaf: the server's leaf DER SHA-256 digest must match it exactly, and it must still be in its validity period and match the name. Overrides `PQPIPE_CA_FILE`. See [certificate rules](certificates.md). |
+| `-c CAFILE` | Read the PEM file `CAFILE` and **add** its certificates to the embedded trust anchors. A CA certificate (basicConstraints cA true) becomes a trust anchor. A non-CA certificate is trusted directly as a pinned leaf: the server's leaf DER SHA-256 digest must match it exactly, and it must still be in its validity period and match the name. Overrides `PQPIPE_CA_FILE`. See [certificate rules](certificates.md). |
 | `-n NAME` | Server name sent in SNI and checked against the certificate. 1 to 253 printable non-whitespace ASCII bytes. Required when `host` is an IP address literal. |
 | `-V` | Print `pqpipe 0.1.0-dev` (the `PQPIPE_VERSION` of `pqpipe.h`) to stdout and exit 0. |
 | `-h`, `--help` | Print the usage text to stderr and exit 0. |
@@ -98,8 +102,8 @@ order:
 
 ```
 pqpipe: connected to HOST:PORT (ADDRESS), name NAME
-pqpipe: TLS 1.3, TLS_CHACHA20_POLY1305_SHA256, group GROUP (0xCODE)
-pqpipe: chain: N certificates sent, M verified up to anchor "ANCHOR"; leaf ECDSA P-BITS, signature SCHEME
+pqpipe: TLS 1.3, CIPHER, group GROUP (0xCODE)
+pqpipe: chain: N certificates sent, M verified up to anchor "ANCHOR"; leaf KEYTYPE, signature SCHEME
 ```
 
 | Field | Values |
@@ -107,12 +111,13 @@ pqpipe: chain: N certificates sent, M verified up to anchor "ANCHOR"; leaf ECDSA
 | `HOST`, `PORT` | As given on the command line. |
 | `ADDRESS` | Numeric address connected to. |
 | `NAME` | The server name (`-n`, else `HOST`). |
-| `GROUP (0xCODE)` | `X25519MLKEM768 (0x11ec)` or `secp384r1 (0x0018)`. Four lowercase hex digits. |
+| `CIPHER` | `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_256_GCM_SHA384` or `TLS_AES_128_GCM_SHA256`. |
+| `GROUP (0xCODE)` | `X25519MLKEM768 (0x11ec)`, `secp384r1 (0x0018)`, `x25519 (0x001d)` or `secp256r1 (0x0017)`. Four lowercase hex digits. |
 | `N` | Certificates the server sent. |
 | `M` | Certificates used up to the anchor, leaf included (1 for a pinned leaf). |
 | `ANCHOR` | Common name of the trust anchor, `?` for non-printable bytes, at most 63 bytes. Empty if the anchor has no common name. |
-| `BITS` | `256` or `384`. |
-| `SCHEME` | `ecdsa_secp256r1_sha256` or `ecdsa_secp384r1_sha384`. |
+| `KEYTYPE` | `ECDSA P-256`, `ECDSA P-384`, or `RSA BITS` (`2048` to `4096`). |
+| `SCHEME` | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256` or `rsa_pss_rsae_sha384`. |
 
 The second line is a stable interface: programs may wait for a complete
 line starting with `pqpipe: TLS 1.3, ` (or containing ` TLS 1.3, `) to
@@ -162,7 +167,7 @@ pqpipe: closed by the server (TCP close after our close_notify)
 |---|---|
 | 0 | `-V` or `-h`; or the connection ended cleanly: the server sent close_notify, or (without `-s`) closed TCP after pqpipe's close_notify. |
 | 1 | Name resolution, connection, TLS, certificate, or relay failure, with one line on stderr; or stdout closed by its reader (no message). |
-| 2 | Usage or configuration error: bad arguments, IP address without `-n`, bad server name, bad timeout, unreadable or useless CA file, out of memory at start. |
+| 2 | Usage or configuration error: bad arguments, IP address without `-n`, bad server name, bad timeout, unreadable or useless CA file, unavailable system CA bundle (`-S`), out of memory at start. |
 
 A signal (for example `SIGTERM`) ends pqpipe with the usual signal status.
 
@@ -186,6 +191,7 @@ Usage and configuration (exit 2):
 | `host is an IP address; give the certificate's DNS name with -n: HOST` |
 | `bad server name (1 to 253 characters)` |
 | `out of memory` |
+| `cannot load system CA bundle` |
 | `cannot open CA file PATH` |
 | `no usable certificates in CA file PATH` |
 
@@ -204,7 +210,7 @@ Connection and TLS (exit 1):
 | `server signature (CertificateVerify) invalid` |
 | `server Finished verification failed` |
 | `cannot read /dev/urandom` |
-| `server key is not ECDSA P-256/P-384 (RSA server keys need RSA-PSS, unsupported)` |
+| `unsupported server certificate key type` |
 | `certificate rejected (malformed, unsupported or constraint violated)` |
 | `certificate expired or not yet valid (check the system clock)` |
 | `certificate not trusted (no path to a trust anchor)` |

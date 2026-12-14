@@ -74,20 +74,23 @@ Read it line by line:
    owns the certificate with an ECDSA P-256 signature.
 4. The last line shows how the connection ended.
 
-## 4. Meet a server that cannot do it
+## 4. Require post-quantum or P-384 with `-P`
 
-Not every server supports post-quantum key exchange. Try github.com:
+By default pqpipe falls back to classical `x25519` or `secp256r1` so
+general-purpose servers like `github.com` work out of the box. Pass
+`-P` to restrict key exchange strictly to `X25519MLKEM768` and
+`secp384r1`:
 
 ```
-$ ./pqpipe github.com </dev/null
+$ ./pqpipe -P github.com </dev/null
 pqpipe: github.com:443: server sent fatal alert 40 (handshake_failure)
 $ echo $?
 1
 ```
 
-pqpipe offered only the post-quantum hybrid (and, if asked, the
-classical secp384r1 curve). github.com supports neither in a form
-pqpipe accepts, so the server ended the handshake. Nothing was sent.
+With `-P`, pqpipe offered only the post-quantum hybrid (and, if asked,
+the classical `secp384r1` curve). Because the server does not support
+either, it ended the handshake and nothing was sent.
 
 ## 5. See a certificate check fail
 

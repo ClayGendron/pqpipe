@@ -352,47 +352,179 @@ static void test_x509_der(void)
     CHECK(pqp_x509_anchor_info(cert2, c2_len, &dn, &dnl, &key, &is_ca) == -1);
 }
 
+static unsigned char g_cap[2048];
+static size_t g_cap_len;
+
+static int wr_cap(void *io, const unsigned char *b, size_t n)
+{
+    (void)io;
+    if (n > sizeof(g_cap) - g_cap_len) {
+        return -1;
+    }
+    memcpy(g_cap + g_cap_len, b, n);
+    g_cap_len += n;
+    return (int)n;
+}
+
+static void test_aead_roundtrip(unsigned cipher)
+{
+    static pqpipe_conn tx, rx;
+    unsigned char buf[64];
+    size_t i;
+
+    memset(&tx, 0, sizeof(tx));
+    memset(&rx, 0, sizeof(rx));
+    tx.wr = wr_cap; tx.state = 1; tx.wenc = 1; tx.info.cipher = cipher;
+    rx.rd = rd_stream; rx.wr = wr; rx.state = 1; rx.renc = 1; rx.info.cipher = cipher;
+    for (i = 0; i < 32; i++) {
+        tx.wkey[i] = rx.rkey[i] = (unsigned char)(0x30 + i);
+    }
+    for (i = 0; i < 12; i++) {
+        tx.wiv[i] = rx.riv[i] = (unsigned char)(0x80 + i);
+    }
+    g_cap_len = 0;
+    CHECK(pqpipe_write(&tx, "hello aead!", 11) == 0);
+    CHECK(pqpipe_flush(&tx) == 0);
+    CHECK(g_cap_len == 5 + 11 + 1 + 16);
+    g_stream = g_cap;
+    g_stream_len = g_cap_len;
+    g_stream_off = 0;
+    CHECK(pqpipe_read(&rx, buf, sizeof(buf)) == 11);
+    CHECK(memcmp(buf, "hello aead!", 11) == 0);
+
+    /* Flip 1 bit in tag -> PQPIPE_E_MAC */
+    g_cap[g_cap_len - 1] ^= 0x01;
+    memset(&rx, 0, sizeof(rx));
+    rx.rd = rd_stream; rx.wr = wr; rx.state = 1; rx.renc = 1; rx.info.cipher = cipher;
+    memcpy(rx.rkey, tx.wkey, 32);
+    memcpy(rx.riv, tx.wiv, 12);
+    g_stream = g_cap;
+    g_stream_len = g_cap_len;
+    g_stream_off = 0;
+    CHECK(pqpipe_read(&rx, buf, sizeof(buf)) == PQPIPE_E_MAC);
+}
+
+/* Build a minimal HelloRetryRequest record echoing the ClientHello SID. */
+static size_t mk_hrr(unsigned char *out, const unsigned char *sid,
+                     unsigned cipher, unsigned group)
+{
+    static const unsigned char hrr_rnd[32] = {
+        0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,
+        0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C
+    };
+    unsigned char body[128];
+    size_t p, ext_pos;
+
+    p = 4;
+    body[p++] = 3; body[p++] = 3;
+    memcpy(body + p, hrr_rnd, 32); p += 32;
+    body[p++] = 32;
+    memcpy(body + p, sid, 32); p += 32;
+    body[p++] = (unsigned char)(cipher >> 8);
+    body[p++] = (unsigned char)cipher;
+    body[p++] = 0;
+    ext_pos = p;
+    p += 2;
+    /* supported_versions = 0x0304 */
+    body[p++] = 0; body[p++] = 43; body[p++] = 0; body[p++] = 2;
+    body[p++] = 3; body[p++] = 4;
+    if (group != 0) {
+        body[p++] = 0; body[p++] = 51; body[p++] = 0; body[p++] = 2;
+        body[p++] = (unsigned char)(group >> 8);
+        body[p++] = (unsigned char)group;
+    }
+    body[ext_pos]     = (unsigned char)((p - ext_pos - 2) >> 8);
+    body[ext_pos + 1] = (unsigned char)(p - ext_pos - 2);
+    body[0] = 2; body[1] = 0;
+    body[2] = (unsigned char)((p - 4) >> 8);
+    body[3] = (unsigned char)(p - 4);
+    return mk_rec(out, 22, body, p);
+}
+
+/* Capture CH1's session ID and reply with a synthetic HRR on first read. */
+static unsigned g_hrr_cipher;
+static unsigned g_hrr_group;
+static unsigned char g_hrr_wire[256];
+static int wr_hrr(void *io, const unsigned char *b, size_t n)
+{
+    (void)io;
+    if (g_stream_len == 0 && n >= 5 + 4 + 2 + 32 + 1 + 32) {
+        g_stream_len = mk_hrr(g_hrr_wire, b + 5 + 4 + 2 + 32 + 1,
+                              g_hrr_cipher, g_hrr_group);
+        g_stream = g_hrr_wire;
+        g_stream_off = 0;
+    }
+    return (int)n;
+}
+
 int main(int argc, char **argv)
 {
     static pqpipe_conn c;
     static unsigned char wire[2048];
-    static const char *const cns[4] = {
-        "GTS Root R3", "GTS Root R4", "ISRG Root X2", "SSL.com TLS ECC Root CA 2022"
+    static const char *const required_cns[] = {
+        "GTS Root R3", "GTS Root R4", "ISRG Root X2",
+        "SSL.com TLS ECC Root CA 2022",
+        "Sectigo Public Server Authentication Root E46",
+        "USERTrust ECC Certification Authority"
     };
     pqpipe_trust *tr;
     char err[300], cn[64];
-    size_t i, off;
+    size_t i, j, off, found;
     int r;
 
     /* trust store */
     tr = pqpipe_trust_new(1);
-    CHECK(tr != NULL && pqpipe_trust_count(tr) == 4);
-    for (i = 0; tr != NULL && i < 4; i++) {
+    CHECK(tr != NULL && pqpipe_trust_count(tr) == 22);
+    found = 0;
+    for (i = 0; tr != NULL && i < 22; i++) {
         pqp_x509_dn_cn(tr->ta[i].dn.data, tr->ta[i].dn.len, cn, sizeof(cn));
-        CHECK(strcmp(cn, cns[i]) == 0);
-        CHECK(tr->ta[i].pkey.key_type == BR_KEYTYPE_EC
-              && tr->ta[i].pkey.key.ec.curve == BR_EC_secp384r1);
+        CHECK(cn[0] != '\0');
+        CHECK((tr->ta[i].pkey.key_type == BR_KEYTYPE_EC
+               && tr->ta[i].pkey.key.ec.curve == BR_EC_secp384r1)
+              || (tr->ta[i].pkey.key_type == BR_KEYTYPE_RSA
+                  && tr->ta[i].pkey.key.rsa.nlen >= 256
+                  && tr->ta[i].pkey.key.rsa.nlen <= 512));
+        for (j = 0; j < sizeof(required_cns) / sizeof(required_cns[0]); j++) {
+            if (strcmp(cn, required_cns[j]) == 0) {
+                found++;
+            }
+        }
     }
+    CHECK(found == sizeof(required_cns) / sizeof(required_cns[0]));
     pqp_x509_dn_cn(tr->ta[0].dn.data, tr->ta[0].dn.len, cn, 4);
-    CHECK(strcmp(cn, "GTS") == 0);
+    CHECK(strlen(cn) == 3);
     CHECK(pqpipe_trust_add_pem_file(tr, "/nonexistent/ca.pem", err, sizeof(err)) == -1);
     CHECK(strstr(err, "cannot open") != NULL);
     /* NULL/zero error buffer safety */
     CHECK(pqpipe_trust_add_pem_file(tr, "/nonexistent/ca.pem", NULL, 0) == -1);
     CHECK(pqpipe_trust_add_pem_file(NULL, "/nonexistent/ca.pem", err, sizeof(err)) == -1);
+    CHECK(pqpipe_trust_add_system(NULL, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "cannot load system CA bundle") != NULL);
+    CHECK(pqpipe_trust_add_system(NULL, NULL, 0) == -1);
     CHECK(pqpipe_trust_add_der(NULL, (const unsigned char *)"\x30\x00", 2) == -1);
     CHECK(pqpipe_trust_add_der(tr, NULL, 2) == -1);
     for (i = 1; i < (size_t)argc; i++) {        /* anchors/*.pem */
         r = pqpipe_trust_add_pem_file(tr, argv[i], err, sizeof(err));
         CHECK(r == 1);
     }
-    CHECK(pqpipe_trust_count(tr) == 4 + (size_t)(argc - 1));
+    CHECK(pqpipe_trust_count(tr) == 22 + (size_t)(argc - 1));
     CHECK(pqpipe_trust_add_der(tr, (const unsigned char *)"\x30\x00", 2) == -1);
     pqpipe_trust_free(tr);
     tr = pqpipe_trust_new(0);
     CHECK(tr != NULL && pqpipe_trust_count(tr) == 0);
     CHECK(pqpipe_trust_add_pem_file(tr, "Makefile", err, sizeof(err)) == -1);
     CHECK(strstr(err, "no usable") != NULL);
+    {
+        FILE *sysfp = fopen("/etc/ssl/cert.pem", "rb");
+        if (sysfp == NULL) {
+            sysfp = fopen("/etc/ssl/certs/ca-certificates.crt", "rb");
+        }
+        if (sysfp != NULL) {
+            fclose(sysfp);
+            CHECK(pqpipe_trust_add_system(tr, err, sizeof(err)) > 0);
+            CHECK(pqpipe_trust_count(tr) > 0);
+        }
+    }
     /* PEM base64 strictness: data after '=', bad padding bits, embedded NUL */
     {
         static const unsigned char bad_pad[] =
@@ -411,9 +543,21 @@ int main(int argc, char **argv)
     /* names */
     CHECK(strcmp(pqpipe_group_name(0x11EC), "X25519MLKEM768") == 0);
     CHECK(strcmp(pqpipe_group_name(0x0018), "secp384r1") == 0);
-    CHECK(strcmp(pqpipe_group_name(0x0017), "unknown") == 0);
+    CHECK(strcmp(pqpipe_group_name(0x001D), "x25519") == 0);
+    CHECK(strcmp(pqpipe_group_name(0x0017), "secp256r1") == 0);
+    CHECK(strcmp(pqpipe_group_name(0x0019), "unknown") == 0);
+    CHECK(strcmp(pqpipe_cipher_name(0x1303), "TLS_CHACHA20_POLY1305_SHA256") == 0);
+    CHECK(strcmp(pqpipe_cipher_name(0x1302), "TLS_AES_256_GCM_SHA384") == 0);
+    CHECK(strcmp(pqpipe_cipher_name(0x1301), "TLS_AES_128_GCM_SHA256") == 0);
+    CHECK(strcmp(pqpipe_cipher_name(0x0000), "unknown") == 0);
+    CHECK(strcmp(pqpipe_sig_name(0x0403), "ecdsa_secp256r1_sha256") == 0);
+    CHECK(strcmp(pqpipe_sig_name(0x0503), "ecdsa_secp384r1_sha384") == 0);
+    CHECK(strcmp(pqpipe_sig_name(0x0804), "rsa_pss_rsae_sha256") == 0);
+    CHECK(strcmp(pqpipe_sig_name(0x0805), "rsa_pss_rsae_sha384") == 0);
+    CHECK(strcmp(pqpipe_sig_name(0x0401), "unknown") == 0);
     CHECK(strcmp(pqpipe_alert_name(40), "handshake_failure") == 0);
     CHECK(strcmp(pqpipe_alert_name(200), "unknown") == 0);
+    CHECK(strstr(pqpipe_strerror(PQPIPE_E_KEYTYPE), "certificate") != NULL);
     CHECK(strstr(pqpipe_strerror(PQPIPE_E_X509_EXPIRED), "expired") != NULL);
     CHECK(strstr(pqpipe_strerror(PQPIPE_E_X509_UNTRUSTED), "not trusted") != NULL);
     CHECK(strstr(pqpipe_strerror(PQPIPE_E_X509_NAME), "host name") != NULL);
@@ -423,11 +567,13 @@ int main(int argc, char **argv)
         CHECK(strstr(pqpipe_strerror(r), " TLS 1.") == NULL);
     }
 
-    /* x509: nothing to verify & strict ECDSA DER rejection (r=0, s=0, neg, non-min) */
+    /* x509: nothing to verify, strict ECDSA DER & RSA-PSS rejection */
     {
         br_x509_pkey k;
         br_ec_public_key ecpk;
-        unsigned char hv[32];
+        br_rsa_public_key rsapk;
+        unsigned char hv[48], rmod[256], rsig[256];
+        static const unsigned char rexp[] = { 0x01, 0x00, 0x01 };
         static const unsigned char sig_r0[] = { 0x30,0x06, 0x02,0x01,0x00, 0x02,0x01,0x01 };
         static const unsigned char sig_s0[] = { 0x30,0x06, 0x02,0x01,0x01, 0x02,0x01,0x00 };
         static const unsigned char sig_neg[] = { 0x30,0x06, 0x02,0x01,0x80, 0x02,0x01,0x01 };
@@ -444,13 +590,30 @@ int main(int argc, char **argv)
         CHECK(pqp_x509_ecdsa_vrfy(hv, 32, &ecpk, sig_neg, sizeof(sig_neg)) == 0);
         CHECK(pqp_x509_ecdsa_vrfy(hv, 32, &ecpk, sig_nm, sizeof(sig_nm)) == 0);
         CHECK(pqp_x509_ecdsa_vrfy(hv, 32, &ecpk, sig_tr, sizeof(sig_tr)) == 0);
+
+        memset(rmod, 0x81, sizeof(rmod));
+        memset(rsig, 0x00, sizeof(rsig));
+        rsapk.n = rmod; rsapk.nlen = sizeof(rmod);
+        rsapk.e = (unsigned char *)rexp; rsapk.elen = sizeof(rexp);
+        CHECK(pqp_x509_rsapss_vrfy(0, NULL, 32, &rsapk, rsig, sizeof(rsig)) == 0);
+        CHECK(pqp_x509_rsapss_vrfy(0, hv, 48, &rsapk, rsig, sizeof(rsig)) == 0);
+        CHECK(pqp_x509_rsapss_vrfy(1, hv, 32, &rsapk, rsig, sizeof(rsig)) == 0);
+        CHECK(pqp_x509_rsapss_vrfy(0, hv, 32, &rsapk, rsig, 128) == 0);
+        CHECK(pqp_x509_rsapss_vrfy(0, hv, 32, &rsapk, rsig, sizeof(rsig)) == 0);
+        CHECK(pqp_x509_rsapss_vrfy(1, hv, 48, &rsapk, rsig, sizeof(rsig)) == 0);
     }
     test_x509_der();
+
+    /* AEAD record round-trip and MAC verification for all 3 suites */
+    test_aead_roundtrip(PQPIPE_CIPHER_CHACHA20_POLY1305_SHA256);
+    test_aead_roundtrip(PQPIPE_CIPHER_AES_256_GCM_SHA384);
+    test_aead_roundtrip(PQPIPE_CIPHER_AES_128_GCM_SHA256);
 
     /* NULL argument checks */
     CHECK(pqpipe_handshake(NULL, "x", rd, wr, NULL, NULL, 0) == PQPIPE_E_IO);
     CHECK(pqpipe_handshake(&c, NULL, rd, wr, NULL, NULL, 0) == PQPIPE_E_IO);
     CHECK(pqpipe_handshake(&c, "x", NULL, wr, NULL, NULL, 0) == PQPIPE_E_IO);
+    CHECK(pqpipe_handshake_opts(&c, "x", rd, wr, NULL, NULL, 0, 2u) == PQPIPE_E_PROTO);
     CHECK(pqpipe_write(NULL, "x", 1) == PQPIPE_E_IO);
     CHECK(pqpipe_flush(NULL) == PQPIPE_E_IO);
     CHECK(pqpipe_read(NULL, err, sizeof(err)) == PQPIPE_E_IO);
@@ -615,6 +778,25 @@ int main(int argc, char **argv)
         CHECK(pqpipe_handshake(&c, "example.com", rd_stream, wr, NULL, tr, 0)
               == PQPIPE_E_ALGO);
     }
+
+    /* HRR validation: no-op HRR, already-sent group, strict refusal of x25519/p256 */
+    g_hrr_cipher = PQPIPE_CIPHER_AES_256_GCM_SHA384;
+    g_hrr_group = 0;            /* no key_share and no cookie -> PQPIPE_E_PROTO */
+    g_stream_len = 0;
+    CHECK(pqpipe_handshake_opts(&c, "example.com", rd_stream, wr_hrr, NULL, tr, 0, 0u)
+          == PQPIPE_E_PROTO);
+    g_hrr_group = PQPIPE_GROUP_X25519MLKEM768;  /* already sent in CH1 */
+    g_stream_len = 0;
+    CHECK(pqpipe_handshake_opts(&c, "example.com", rd_stream, wr_hrr, NULL, tr, 0, 0u)
+          == PQPIPE_E_PROTO);
+    g_hrr_group = PQPIPE_GROUP_X25519;          /* refused under strict groups */
+    g_stream_len = 0;
+    CHECK(pqpipe_handshake_opts(&c, "example.com", rd_stream, wr_hrr, NULL, tr, 0,
+                                PQPIPE_F_STRICT_GROUPS) == PQPIPE_E_ALGO);
+    g_hrr_group = PQPIPE_GROUP_SECP256R1;       /* refused under strict groups */
+    g_stream_len = 0;
+    CHECK(pqpipe_handshake_opts(&c, "example.com", rd_stream, wr_hrr, NULL, tr, 0,
+                                PQPIPE_F_STRICT_GROUPS) == PQPIPE_E_ALGO);
     pqpipe_trust_free(tr);
 
     printf("unit: %s (%d failure%s)\n", g_fail ? "FAIL" : "ok", g_fail,

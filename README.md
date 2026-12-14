@@ -1,15 +1,13 @@
 # pqpipe
 
-A small TLS 1.3 client with post-quantum key exchange
+A small, general-purpose TLS 1.3 client with post-quantum key exchange
 (X25519MLKEM768), written in C89 for Mac OS X 10.0 through current
-macOS and other POSIX systems. No dependencies; the command is about
-79 KB.
+macOS and other POSIX systems. No dependencies; the command stays under
+128 KiB.
 
-> **Status: experimental and unreviewed.** About 1,850 lines of new
-> protocol and certificate code (`src/tls.c`, `src/x509.c`) carry the
-> security of every connection, and nobody but the author has reviewed
-> them. Do not rely on pqpipe where a failure would be costly. See
-> [SECURITY.md](SECURITY.md).
+> **Status: experimental.** About 2,000 lines of protocol and
+> certificate code (`src/tls.c`, `src/x509.c`) carry the security of
+> every connection. See [SECURITY.md](SECURITY.md).
 
 pqpipe comes in two forms:
 
@@ -20,12 +18,16 @@ pqpipe comes in two forms:
   it so.
 - **A C library.** `libpqpipe.a` with one header, `pqpipe.h`.
 
-It speaks TLS 1.3 with one cipher suite (ChaCha20-Poly1305) and offers
-only X25519MLKEM768 for key exchange; it falls back to secp384r1 only
-if the server asks. It never uses P-256 or plain X25519. Cryptography
-comes from [BearSSL](https://bearssl.org/) and
+It speaks TLS 1.3 with ChaCha20-Poly1305 (preferred), AES-256-GCM-SHA384
+and AES-128-GCM-SHA256, ECDSA and RSA-PSS server authentication, and
+22 embedded public roots (plus `-S` for the system CA bundle and `-c`
+for extra PEM files). It sends an `X25519MLKEM768` key share first and
+falls back via HelloRetryRequest to `secp384r1`, `x25519`, or
+`secp256r1` for servers without post-quantum support; pass `-P` to
+restrict key exchange to `X25519MLKEM768` and `secp384r1` only.
+Cryptography comes from [BearSSL](https://bearssl.org/) and
 [mlkem-native](https://github.com/pq-code-package/mlkem-native), both
-vendored.
+vendored unmodified.
 
 ## Quick start
 
@@ -42,12 +44,11 @@ HTTP/1.1 200 OK
 pqpipe: closed by the server (TCP close after our close_notify)
 ```
 
-Many servers cannot do this yet. Those that support neither
-X25519MLKEM768 nor secp384r1, nor ChaCha20-Poly1305, or that have an
-RSA certificate, refuse the connection:
+Pass `-P` when you want to refuse servers that do not support
+`X25519MLKEM768` or `secp384r1`:
 
 ```
-$ pqpipe github.com </dev/null
+$ pqpipe -P github.com </dev/null
 pqpipe: github.com:443: server sent fatal alert 40 (handshake_failure)
 ```
 
