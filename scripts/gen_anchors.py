@@ -102,7 +102,7 @@ def main(paths):
     out.append("")
     entries = []
     idx = 0
-    for path in paths:
+    for path in sorted(paths):
         text = open(path).read()
         for b64 in re.findall(r"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----",
                               text, re.S):
